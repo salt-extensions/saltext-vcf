@@ -21,6 +21,12 @@ import time
 import requests
 import urllib3
 
+from saltext.vcf.utils.fleet_errors import extract_issues
+from saltext.vcf.utils.fleet_errors import format_error_body
+from saltext.vcf.utils.fleet_errors import format_issues
+from saltext.vcf.utils.fleet_errors import message_text
+from saltext.vcf.utils.fleet_errors import parse_error_body
+
 try:
     from salt.exceptions import CommandExecutionError
 except Exception:
@@ -37,9 +43,14 @@ SUCCESS_STATES = ("COMPLETED", "SUCCEEDED")
 
 
 class FleetLcmError(CommandExecutionError):
-    def __init__(self, message, status_code=None):
+    """``details`` is a list of dicts (severity, source, check, message, resolution, ...) when the
+    failure has structured causes, for example the failed prechecks of a task."""
+
+    def __init__(self, message, status_code=None, details=None, task_status=None):
         super().__init__(message)
         self.status_code = status_code
+        self.details = details or []
+        self.task_status = task_status  # set when a task ENDED badly (not for timeouts)
 
 
 class FleetLcmClient:
@@ -129,11 +140,18 @@ class FleetLcmClient:
             self._token = None
             return self.request(method, path, body, _reauth=False)
         if response.status_code >= 400:
+            parsed = parse_error_body(response.text)
+            shown = format_error_body(parsed) if parsed else response.text
             raise FleetLcmError(
                 "Fleet Lifecycle API {} {} failed. HTTP {}. Response: {}".format(
-                    method, path, response.status_code, response.text
+                    method, path, response.status_code, shown
                 ),
                 status_code=response.status_code,
+                details=(
+                    [{"severity": "ERROR", "source": f"{method} {path}", **parsed}]
+                    if parsed
+                    else []
+                ),
             )
         if not response.text.strip():
             return None
@@ -250,5 +268,68 @@ class FleetLcmClient:
             not_found = 0
             self.log.info("Fleet Lifecycle task %s status: %s", task_id, status)
         if status not in SUCCESS_STATES:
-            raise FleetLcmError(f"Task {task_id} ended with status {status}: {response}")
+            details = self.describe_task_failure(task_id, response)
+            raise FleetLcmError(
+                self._failure_message(task_id, status, response, details),
+                details=details,
+                task_status=status,
+            )
         return {"task_id": task_id, "status": status, "task": response}
+
+    def list_tasks(self):
+        payload = self.request("GET", "/fleet-lcm/v1/tasks")
+        items = payload.get("elements") if isinstance(payload, dict) else payload
+        return [t for t in items or [] if isinstance(t, dict)]
+
+    @staticmethod
+    def _task_label(task):
+        """The component a task is about, for example ``VCF Operations``."""
+        args = (task.get("description") or {}).get("args") or {}
+        return args.get("componentName") or task.get("resourceType") or task.get("name")
+
+    def describe_task_failure(self, task_id, response):
+        """Why a task failed: its own errors plus those of its failed child tasks (for example one
+        precheck workflow per component). Best effort: never raises, so the original failure stays
+        the one reported."""
+        response = response if isinstance(response, dict) else {}
+        issues = extract_issues(response, self._task_label(response))
+        try:
+            children = [
+                t
+                for t in self.list_tasks()
+                if t.get("parentTaskId") == task_id and t.get("status") in ("FAILED", "CANCELED")
+            ]
+            for child in children:
+                label = self._task_label(child)
+                try:
+                    full = self.request("GET", f"/fleet-lcm/v1/tasks/{child['id']}") or child
+                except FleetLcmError:
+                    full = child
+                found = extract_issues(full, label)
+                issues.extend(
+                    found
+                    or [
+                        {
+                            "source": label,
+                            "severity": "ERROR",
+                            "status": child.get("status"),
+                            "message": f"{child.get('name') or 'task'} {child.get('status')}",
+                        }
+                    ]
+                )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.log.debug("Could not collect the failed child tasks of %s: %s", task_id, exc)
+        return issues
+
+    def _failure_message(self, task_id, status, response, details):
+        label = self._task_label(response) if isinstance(response, dict) else None
+        head = f"Task {task_id}{f' ({label})' if label else ''} ended with status {status}"
+        if details:
+            return f"{head}:\n{format_issues(details)}"
+        shown = {
+            k: response[k]
+            for k in ("name", "status", "type", "resourceType", "updateTime")
+            if isinstance(response, dict) and response.get(k)
+        }
+        text = message_text(response.get("message")) if isinstance(response, dict) else None
+        return f"{head}; the appliance gave no details ({text or shown})"

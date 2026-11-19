@@ -2,6 +2,7 @@
 
 import pytest
 
+from saltext.vcf.clients.fleet_lcm import FleetLcmError
 from saltext.vcf.clients.mgmt_components_upgrade import MgmtComponentsUpgradeClient
 from saltext.vcf.modules import vcf_mgmt_components_upgrade as mod
 
@@ -62,7 +63,7 @@ class FakeClient:
     def running_workflows(self):
         return list(self.busy)
 
-    def assert_scope(self, task_id, component_id):
+    def assert_scope(self, task_id, component_id, wait_seconds=15):
         if self.scope_error:
             raise self.scope_error
 
@@ -74,7 +75,11 @@ class FakeClient:
         self.calls.append(("apply", component_id))
         return f"apply-{component_id}"
 
+    wait_errors = {}  # task id -> exception to raise from wait_for_task
+
     def wait_for_task(self, task_id, *_a):
+        if task_id in self.wait_errors:
+            raise self.wait_errors[task_id]
         if task_id == self.fail_on:
             raise RuntimeError(f"{task_id} failed")
         return {"task_id": task_id, "status": "SUCCEEDED"}
@@ -265,3 +270,160 @@ def test_report(fake):
     assert res["changed"] is False
     assert res["data"]["available_versions"] == ["9.1.0"]
     assert len(res["data"]["components"]) == 3
+
+
+# ---- per-component steps -------------------------------------------------------------------------
+
+
+def _steps(fake):
+    return [c for c in fake.calls if c[0] in ("precheck", "apply")]
+
+
+def test_component_validate_precheck_upgrade_report_touch_only_that_component(fake):
+    assert mod.validate_component("VSP")["changed"] is False
+    assert mod.precheck_component("VSP", scope_wait_seconds=0)["changed"] is True
+    assert mod.upgrade_component("VSP")["changed"] is True
+    assert _steps(fake) == [("precheck", "v"), ("apply", "v")]
+
+
+def test_component_report_fails_until_the_component_reaches_target(fake):
+    with pytest.raises(Exception, match="not at 9.1.0 after the upgrade.*vsp is 1.0"):
+        mod.report_component("VSP")
+    fake.inventory[1]["currentVersion"] = "2.0"
+    res = mod.report_component("VSP")
+    assert res["changed"] is False and "is at 9.1.0" in res["comment"]
+
+
+def test_component_report_in_test_mode_does_not_fail(fake):
+    assert mod.report_component("VSP", dry_run=True)["success"] is True
+
+
+def test_component_steps_are_noops_when_already_at_target(fake):
+    fake.inventory[1]["currentVersion"] = "2.0"
+    for step in (mod.validate_component, mod.precheck_component, mod.upgrade_component):
+        res = step("VSP")
+        assert res["changed"] is False and "already at" in res["comment"]
+    assert _steps(fake) == []
+
+
+def test_not_deployed_component_is_skipped_with_an_accurate_message(fake):
+    for step in (
+        mod.validate_component,
+        mod.precheck_component,
+        mod.upgrade_component,
+        mod.report_component,
+    ):
+        res = step("VCFA")
+        assert res["changed"] is False and "not deployed" in res["comment"]
+    assert _steps(fake) == []
+
+
+def test_component_dry_run_submits_nothing(fake):
+    assert mod.precheck_component("VSP", dry_run=True)["changed"] is True
+    assert mod.upgrade_component("VSP", dry_run=True)["changed"] is True
+    assert _steps(fake) == []
+
+
+def test_component_blocked_by_plan_status_fails_validate_and_submits_nothing(fake):
+    fake.plan_status = {"v": {"status": "INELIGIBLE", "dependsOn": ["OPS"]}}
+    with pytest.raises(Exception, match="not ready.*INELIGIBLE.*depends on OPS"):
+        mod.validate_component("VSP")
+    with pytest.raises(Exception, match="not ready"):
+        mod.precheck_component("VSP", scope_wait_seconds=0)
+    assert _steps(fake) == []
+
+
+def test_component_steps_refuse_while_tasks_are_running(fake):
+    fake.busy = [{"resourceType": "OPS", "type": "APPLY"}]
+    for step in (mod.precheck_component, mod.upgrade_component):
+        with pytest.raises(Exception, match="already running"):
+            step("VSP", scope_wait_seconds=0)
+    assert _steps(fake) == []
+
+
+def test_component_precheck_aborts_when_scope_is_wider_than_the_component(fake):
+    fake.scope_error = RuntimeError("scoping not honored")
+    with pytest.raises(RuntimeError, match="scoping not honored"):
+        mod.precheck_component("VSP", scope_wait_seconds=0)
+    assert _steps(fake) == [("precheck", "v")]  # never reaches an apply
+
+
+# ---- failure messages ------------------------------------------------------------------------------
+
+DISK_ISSUE = {
+    "source": "Management VCF Services Platform",
+    "severity": "ERROR",
+    "check": "Disk space",
+    "message": "Only 3 GB free",
+    "resolution": "Free 10 GB",
+}
+
+
+def test_failed_precheck_returns_the_component_the_step_and_every_problem(fake):
+    fake.plan_status = {
+        "v": {
+            "status": "ELIGIBLE",
+            "messages": [
+                {"level": "ERROR", "message": {"localizedMessage": "NTP is out of sync"}},
+                {"level": "INFO", "message": {"defaultMessage": "fine"}},
+            ],
+        }
+    }
+    fake.wait_errors = {
+        "pre-v": FleetLcmError(
+            "Task pre-v ended with status FAILED", details=[DISK_ISSUE], task_status="FAILED"
+        )
+    }
+    with pytest.raises(FleetLcmError) as exc:
+        mod.precheck_component("VSP", scope_wait_seconds=0)
+    msg = str(exc.value)
+    assert msg.startswith(
+        "Management VCF Services Platform precheck failed (task pre-v, status FAILED):"
+    )
+    assert "Disk space: Only 3 GB free -> Free 10 GB" in msg and "NTP is out of sync" in msg
+    assert "fine" not in msg
+    assert [d["message"] for d in exc.value.details] == ["Only 3 GB free", "NTP is out of sync"]
+    assert _steps(fake) == [("precheck", "v")]  # no apply after a failed precheck
+
+
+def test_failed_upgrade_is_reported_as_an_upgrade_failure(fake):
+    fake.wait_errors = {
+        "apply-v": FleetLcmError(
+            "x", details=[{**DISK_ISSUE, "message": "VM reconfigure failed"}], task_status="FAILED"
+        )
+    }
+    with pytest.raises(
+        FleetLcmError, match=r"(?s)upgrade failed \(task apply-v.*VM reconfigure failed"
+    ):
+        mod.upgrade_component("VSP")
+
+
+def test_failure_without_any_details_still_carries_the_original_text(fake):
+    fake.wait_errors = {
+        "pre-v": FleetLcmError("the appliance gave no details", task_status="FAILED")
+    }
+    with pytest.raises(FleetLcmError, match=r"(?s)precheck failed.*the appliance gave no details"):
+        mod.precheck_component("VSP", scope_wait_seconds=0)
+
+
+def test_a_timeout_passes_through_unchanged(fake):
+    timeout = FleetLcmError(
+        "Task pre-v still RUNNING after 3600s. The wait timed out; it may still be running"
+    )
+    fake.wait_errors = {"pre-v": timeout}
+    with pytest.raises(FleetLcmError) as exc:
+        mod.precheck_component("VSP", scope_wait_seconds=0)
+    assert exc.value is timeout
+
+
+def test_plan_wide_apply_names_the_failed_component_too(fake):
+    fake.wait_errors = {
+        "pre-s": FleetLcmError(
+            "x", details=[{**DISK_ISSUE, "source": "SDDC"}], task_status="FAILED"
+        )
+    }
+    with pytest.raises(
+        FleetLcmError, match=r"(?s)SDDC Lifecycle Mgmt .* precheck failed .*Only 3 GB free"
+    ):
+        mod.apply_upgrade()
+    assert _steps(fake) == [("precheck", "s")]

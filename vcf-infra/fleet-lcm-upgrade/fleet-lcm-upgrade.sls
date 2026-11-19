@@ -9,6 +9,7 @@ fleet-lcm-ready:
     - username: {{ conn.username }}
     - password: {{ conn.password }}
     - verify_ssl: {{ conn.verify_ssl }}
+    - events: {{ up.events }}
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}
@@ -20,6 +21,7 @@ fleet-lcm-plan-configured:
     - username: {{ conn.username }}
     - password: {{ conn.password }}
     - verify_ssl: {{ conn.verify_ssl }}
+    - events: {{ up.events }}
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}
@@ -35,6 +37,7 @@ fleet-lcm-upgrade-applied:
     - username: {{ conn.username }}
     - password: {{ conn.password }}
     - verify_ssl: {{ conn.verify_ssl }}
+    - events: {{ up.events }}
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}
@@ -50,5 +53,6 @@ fleet-lcm-report:
     - username: {{ conn.username }}
     - password: {{ conn.password }}
     - verify_ssl: {{ conn.verify_ssl }}
+    - events: {{ up.events }}
     - require:
       - vcf_fleet_lcm: fleet-lcm-upgrade-applied

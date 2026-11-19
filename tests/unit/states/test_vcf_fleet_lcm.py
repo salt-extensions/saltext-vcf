@@ -57,3 +57,83 @@ def test_exception_fails_state(monkeypatch):
     monkeypatch.setattr(st, "__opts__", {"test": False}, raising=False)
     ret = st.reported("n")
     assert ret["result"] is False and "bad" in ret["comment"]
+
+
+# ---- progress events -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def events(monkeypatch):
+    sent = []
+    monkeypatch.setattr(st, "__opts__", {"test": False}, raising=False)
+    monkeypatch.setattr(
+        st,
+        "__salt__",
+        {
+            "vcf_fleet_lcm.apply_upgrade": lambda **_k: {
+                "success": True,
+                "comment": "upgrade done",
+                "changed": True,
+                "changes": {"x": 1},
+                "data": {
+                    "current_version": "9.1.1",
+                    "target_version": "9.1.2",
+                    "task": {"task_id": "t1", "status": "SUCCEEDED", "task": {"big": "x" * 3000}},
+                    "available_versions": ["9.1.2"],
+                },
+            },
+            "event.send": lambda tag, data=None: sent.append((tag, data)),
+        },
+        raising=False,
+    )
+    return sent
+
+
+def test_each_step_sends_start_and_end_events_to_the_master(events):
+    ret = st.upgrade_applied("fleet-lcm-upgrade-applied", host="h")
+    assert ret["result"] is True
+    assert [e[0] for e in events] == [
+        "vcf/fleet-lcm-upgrade/upgrade/start",
+        "vcf/fleet-lcm-upgrade/upgrade/end",
+    ]
+    start, end = events[0][1], events[1][1]
+    assert (
+        start["workflow"] == "fleet-lcm-upgrade"
+        and start["state_id"] == "fleet-lcm-upgrade-applied"
+    )
+    assert start["component_type"] == "VCF_FLEET_LCM" and start["step"] == "upgrade"
+    assert end["result"] is True and end["comment"] == "upgrade done"
+    # only the versions and the task outcome are sent, not the whole task response
+    assert end["data"] == {
+        "current_version": "9.1.1",
+        "target_version": "9.1.2",
+        "task": {"task_id": "t1", "status": "SUCCEEDED"},
+    }
+
+
+@pytest.mark.parametrize(
+    "state,step",
+    [
+        ("ready_validated", "ready"),
+        ("plan_configured", "plan"),
+        ("upgrade_applied", "upgrade"),
+        ("full_upgrade", "full-upgrade"),
+        ("depot_synced", "depot-sync"),
+        ("reported", "report"),
+    ],
+)
+def test_step_names_in_the_event_tags(calls, monkeypatch, state, step):
+    sent = []
+    funcs = dict(st.__salt__)
+    funcs["event.send"] = lambda tag, data=None: sent.append(tag)
+    monkeypatch.setattr(st, "__salt__", funcs, raising=False)
+    getattr(st, state)("n", host="h")
+    assert sent == [f"vcf/fleet-lcm-upgrade/{step}/start", f"vcf/fleet-lcm-upgrade/{step}/end"]
+
+
+def test_no_events_in_test_mode_or_when_disabled(events, monkeypatch):
+    st.upgrade_applied("n", events=False)
+    assert events == []
+    monkeypatch.setattr(st, "__opts__", {"test": True}, raising=False)
+    st.upgrade_applied("n")
+    assert events == []

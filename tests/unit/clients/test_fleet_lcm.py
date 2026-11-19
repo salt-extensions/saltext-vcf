@@ -195,3 +195,136 @@ def test_wait_keeps_retrying_other_errors_and_resets_the_404_count(client, monke
         ],
     )
     assert client.wait_for_task("t1", sleep=lambda _s: None)["status"] == "SUCCEEDED"
+
+
+# ---- failure details -------------------------------------------------------------------------------
+
+PRECHECK_CHILD = {
+    "id": "c1",
+    "parentTaskId": "parent",
+    "status": "FAILED",
+    "name": "VSP_COMPONENT_PRECHECK",
+    "description": {"args": {"componentName": "VCF Operations"}},
+    "result": {
+        "precheckGroups": [
+            {
+                "id": "G",
+                "name": {"defaultMessage": "Health"},
+                "status": "FAILED",
+                "prechecks": [
+                    {
+                        "id": "DISK",
+                        "name": {"defaultMessage": "Disk space"},
+                        "status": "FAILED",
+                        "issue": {
+                            "id": "VCF-1",
+                            "type": "ERROR",
+                            "message": {"localizedMessage": "Only 3 GB free"},
+                            "resolution": {"defaultMessage": "Free 10 GB"},
+                        },
+                    }
+                ],
+            }
+        ]
+    },
+}
+
+
+def _routes(client, monkeypatch, routes):
+    def request(method, path, body=None):
+        value = routes[path]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(client, "request", request)
+
+
+def test_failed_task_error_names_the_failed_prechecks_of_its_child_tasks(client, monkeypatch):
+    _routes(
+        client,
+        monkeypatch,
+        {
+            "/fleet-lcm/v1/tasks/parent": {
+                "status": "FAILED",
+                "name": "FLEET_UPGRADE_PLAN_EXECUTION",
+            },
+            "/fleet-lcm/v1/tasks": {
+                "elements": [
+                    {"id": "x", "parentTaskId": "other", "status": "FAILED"},
+                    {"id": "ok", "parentTaskId": "parent", "status": "SUCCEEDED"},
+                    {k: v for k, v in PRECHECK_CHILD.items() if k != "result"},
+                ]
+            },
+            "/fleet-lcm/v1/tasks/c1": PRECHECK_CHILD,
+        },
+    )
+    with pytest.raises(FleetLcmError) as exc:
+        client.wait_for_task("parent", sleep=lambda _s: None)
+    msg = str(exc.value)
+    assert "Task parent (FLEET_UPGRADE_PLAN_EXECUTION) ended with status FAILED" in msg
+    assert "[ERROR] VCF Operations / Disk space: Only 3 GB free -> Free 10 GB" in msg
+    assert exc.value.task_status == "FAILED"
+    assert exc.value.details[0]["message"] == "Only 3 GB free"
+    assert exc.value.details[0]["resolution"] == "Free 10 GB"
+
+
+def test_failed_child_without_any_detail_is_still_named(client, monkeypatch):
+    child = {k: v for k, v in PRECHECK_CHILD.items() if k != "result"}
+    _routes(
+        client,
+        monkeypatch,
+        {
+            "/fleet-lcm/v1/tasks/parent": {"status": "FAILED"},
+            "/fleet-lcm/v1/tasks": [child],
+            "/fleet-lcm/v1/tasks/c1": FleetLcmError("boom", status_code=500),
+        },
+    )
+    with pytest.raises(FleetLcmError, match="VCF Operations: VSP_COMPONENT_PRECHECK FAILED"):
+        client.wait_for_task("parent", sleep=lambda _s: None)
+
+
+def test_failure_without_details_says_so_and_never_hides_the_original_error(client, monkeypatch):
+    _routes(
+        client,
+        monkeypatch,
+        {
+            "/fleet-lcm/v1/tasks/t1": {"status": "FAILED", "name": "T", "type": "APPLY"},
+            "/fleet-lcm/v1/tasks": FleetLcmError("tasks list is down", status_code=500),
+        },
+    )
+    with pytest.raises(
+        FleetLcmError, match="ended with status FAILED; the appliance gave no details"
+    ) as exc:
+        client.wait_for_task("t1", sleep=lambda _s: None)
+    assert exc.value.details == [] and exc.value.task_status == "FAILED"
+
+
+def test_a_timeout_is_not_reported_as_a_task_failure(client, monkeypatch):
+    _scripted(client, monkeypatch, [{"status": "RUNNING"}] * 3)
+    with pytest.raises(FleetLcmError) as exc:
+        client.wait_for_task("t1", timeout_seconds=0, sleep=lambda _s: None)
+    assert exc.value.task_status is None
+
+
+class _ErrResp:
+    status_code = 403
+    ok = False
+    text = (
+        '{"code":"VCF_LCM_403_FORBIDDEN","message":{"defaultMessage":"Access forbidden"},'
+        '"detail":"VCF_FLEET_ADMIN role is not authorized to create upgrade plans targeting component type X",'
+        '"resolution":{"defaultMessage":"Ensure permissions"},"referenceId":"F89D"}'
+    )
+
+
+def test_http_errors_are_readable_and_carry_structured_details(client, monkeypatch):
+    client._token = "t"
+    monkeypatch.setattr(client.session, "request", lambda *a, **k: _ErrResp())
+    with pytest.raises(FleetLcmError) as exc:
+        client.request("PATCH", "/fleet-lcm/v1/upgrade-plans/p", {})
+    msg = str(exc.value)
+    assert (
+        "HTTP 403. Response: VCF_LCM_403_FORBIDDEN: VCF_FLEET_ADMIN role is not authorized" in msg
+    )
+    assert "resolution: Ensure permissions | referenceId: F89D" in msg and "{" not in msg
+    assert exc.value.status_code == 403 and exc.value.details[0]["reference_id"] == "F89D"

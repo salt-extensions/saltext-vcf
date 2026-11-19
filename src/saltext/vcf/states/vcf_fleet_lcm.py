@@ -1,32 +1,67 @@
-# pylint: disable=broad-exception-caught
+"""Fleet Lifecycle upgrade states.
+
+Progress events: every state fires ``vcf/fleet-lcm-upgrade/<step>/start`` when it begins and
+``vcf/fleet-lcm-upgrade/<step>/end`` when it finishes to the Salt master's event bus (``event.send``), so
+a run can be tracked from the master, for example::
+
+    salt-run state.event tagmatch='vcf/fleet-lcm-upgrade/*' pretty=True
+
+``<step>`` is one of ``ready``, ``plan``, ``upgrade``, ``full-upgrade``, ``depot-sync``, ``report``. The
+``end`` event carries ``result`` (True/False/None), ``comment``, ``duration`` and the versions involved.
+Events are not sent in test mode, and sending can never fail a state; pass ``events: False`` to turn
+them off.
+"""
+
 import logging
+
+from saltext.vcf.utils.state_progress import run_with_progress
 
 log = logging.getLogger(__name__)
 __virtualname__ = "vcf_fleet_lcm"
+
+EVENT_PREFIX = "vcf/fleet-lcm-upgrade"
+STEPS = {
+    "validate_ready": "ready",
+    "configure_plan": "plan",
+    "apply_upgrade": "upgrade",
+    "full_upgrade": "full-upgrade",
+    "sync_depot_metadata": "depot-sync",
+    "report": "report",
+}
 
 
 def __virtual__():
     return __virtualname__
 
 
+def _summarize(data):
+    """Versions and the task outcome; the full task response and system info are not sent."""
+    summary = {k: data[k] for k in ("current_version", "target_version") if k in data}
+    task = data.get("task")
+    if isinstance(task, dict):
+        summary["task"] = {k: task.get(k) for k in ("task_id", "status")}
+    return summary
+
+
 def _run(name, func, dry_run_aware, kwargs):
-    ret = {"name": name, "result": True, "changes": {}, "comment": ""}
-    test = __opts__.get("test", False)
-    try:
-        if dry_run_aware:
-            kwargs["dry_run"] = test
-        result = __salt__[f"vcf_fleet_lcm.{func}"](**kwargs)
-    except Exception as exc:
-        log.exception("fleet_lcm state failed")
-        ret["result"] = False
-        ret["comment"] = str(exc)
-        return ret
-    ret["result"] = bool(result.get("success", result.get("result", True)))
-    ret["comment"] = result.get("comment", "")
-    ret["changes"] = result.get("changes", {}) if result.get("changed") else {}
-    if result.get("changed") and test:
-        ret["result"] = None
-    return ret
+    step = STEPS.get(func, func)
+    return run_with_progress(
+        name,
+        f"vcf_fleet_lcm.{func}",
+        kwargs,
+        salt_funcs=__salt__,
+        test=__opts__.get("test", False),
+        dry_run_aware=dry_run_aware,
+        tag=f"{EVENT_PREFIX}/{step}",
+        base={
+            "workflow": "fleet-lcm-upgrade",
+            "state_id": name,
+            "step": step,
+            "component_type": "VCF_FLEET_LCM",
+        },
+        summarize=_summarize,
+        logger=log,
+    )
 
 
 def ready_validated(name, **kwargs):

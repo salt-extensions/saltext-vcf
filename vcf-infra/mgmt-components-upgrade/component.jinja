@@ -1,0 +1,52 @@
+{#- Emits the four steps for one management component: validate -> precheck -> upgrade -> report.
+    Each step is its own state ID (mgmt-upgrade-<slug>-<step>), so a run shows which component and
+    which step failed. Steps are idempotent (a component already at target is a no-op), so the next
+    run resumes from the component that failed. -#}
+{% from "mgmt-components-upgrade/map.jinja" import cfg with context %}
+{% set conn = cfg.connection %}
+{% set up = cfg.upgrade %}
+
+{% macro args(ctype) %}
+    - component_type: {{ ctype }}
+    - host: {{ conn.host }}
+    - ops_host: {{ conn.ops_host }}
+    - username: {{ conn.username }}
+    - password: {{ conn.password }}
+    - verify_ssl: {{ conn.verify_ssl }}
+    {% if up.target_version %}
+    - target_version: {{ up.target_version }}
+    {% endif %}
+    {% if up.plan_id %}
+    - plan_id: {{ up.plan_id }}
+    {% endif %}
+    - events: {{ up.events }}
+{%- endmacro %}
+
+{% macro component(slug, ctype) %}
+mgmt-upgrade-{{ slug }}-validate:
+  vcf_mgmt_components_upgrade.component_validated:
+{{ args(ctype) }}
+
+mgmt-upgrade-{{ slug }}-precheck:
+  vcf_mgmt_components_upgrade.component_prechecked:
+{{ args(ctype) }}
+    - timeout_seconds: {{ up.plan_timeout_seconds }}
+    - poll_interval_seconds: {{ up.poll_interval_seconds }}
+    - scope_wait_seconds: {{ up.scope_wait_seconds }}
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-validate
+
+mgmt-upgrade-{{ slug }}-upgrade:
+  vcf_mgmt_components_upgrade.component_upgraded:
+{{ args(ctype) }}
+    - timeout_seconds: {{ up.apply_timeout_seconds }}
+    - poll_interval_seconds: {{ up.poll_interval_seconds }}
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-precheck
+
+mgmt-upgrade-{{ slug }}-report:
+  vcf_mgmt_components_upgrade.component_reported:
+{{ args(ctype) }}
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-upgrade
+{% endmacro %}

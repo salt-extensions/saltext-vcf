@@ -230,13 +230,15 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
         ]
 
     @staticmethod
-    def build_queue(components, release, order=None):
+    def build_queue(components, release, order=None, strict=True):
         """Resolve the ordered upgrade queue from the inventory and the target release.
 
         Returns ``(queue, warnings)``. Each queue item has ``id``, ``type``, ``label``, ``fqdn``,
         ``current`` and ``desired``. Order entries without an inventory component, or without a
         version in the release, are skipped with a warning; so are deployed release components
         that are missing from the order (they are NOT upgraded). Nothing matching is an error.
+        ``strict=False`` is for resolving a single component: no missing-from-order warnings, and an
+        empty queue (component not deployed) is returned instead of raised.
         """
         order = order or UPGRADE_ORDER
         desired = {
@@ -270,7 +272,7 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
                     for comp in matches
                 )
         ordered = {_norm(t) for t, _ in order} | {_norm(t) for t in IGNORED_TYPES}
-        for comp in components:
+        for comp in components if strict else ():
             ctype = _norm(comp.get("componentType"))
             if ctype in desired and ctype not in ordered:
                 warnings.append(
@@ -278,7 +280,7 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
                         comp.get("componentType")
                     )
                 )
-        if not queue:
+        if not queue and strict:
             raise FleetLcmError(
                 "No inventory component matched the upgrade order. Inventory types: {}. "
                 "Run vcf_mgmt_components_upgrade.inspect_api to see the raw responses.".format(
@@ -311,11 +313,6 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
         if plan_component.get("dependsOn"):
             reason += "; depends on " + ", ".join(plan_component["dependsOn"])
         return reason
-
-    def list_tasks(self):
-        return [
-            t for t in _elements(self.request("GET", "/fleet-lcm/v1/tasks")) if isinstance(t, dict)
-        ]
 
     def running_workflows(self):
         """Precheck/apply tasks that are still running; starting another on top of them is unsafe."""
