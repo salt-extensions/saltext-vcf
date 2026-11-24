@@ -7,7 +7,7 @@ from the master, for example::
     salt-run state.event tagmatch='vcf/mgmt-upgrade/*' pretty=True
 
 ``<component>`` is the componentType in lower case (``all`` for plan-level steps) and ``<step>`` is one
-of ``ready``, ``plan``, ``validate``, ``precheck``, ``upgrade``, ``report``. The ``end`` event carries
+of ``ready``, ``select-version``, ``plan``, ``validate``, ``precheck``, ``upgrade``, ``report``. The ``end`` event carries
 ``result`` (True/False/None), ``comment``, ``duration`` and, for component steps, ``component_index``
 of ``components_total``. Events are not sent in test mode, and sending can never fail a state; pass
 ``events: False`` to turn them off.
@@ -25,6 +25,7 @@ EVENT_PREFIX = "vcf/mgmt-upgrade"
 STEPS = {
     "validate_ready": "ready",
     "configure_plan": "plan",
+    "select_latest_version": "select-version",
     "validate_component": "validate",
     "precheck_component": "precheck",
     "upgrade_component": "upgrade",
@@ -80,6 +81,10 @@ def _run(name, func, dry_run_aware, kwargs):
 
 def ready_validated(name, **kwargs):
     return _run(name, "validate_ready", False, kwargs)
+
+
+def latest_version_selected(name, **kwargs):
+    return _run(name, "select_latest_version", True, kwargs)
 
 
 def plan_configured(name, **kwargs):

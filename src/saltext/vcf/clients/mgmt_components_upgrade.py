@@ -68,6 +68,14 @@ def _elements(payload, keys=("elements",)):
     return payload or []
 
 
+def _version_key(release):
+    """Sort key for a release such as ``9.1.2.0``; ``None`` if it is not purely numeric."""
+    try:
+        return tuple(int(part) for part in str(release_version(release)).split("."))
+    except ValueError:
+        return None
+
+
 def release_version(release):
     if isinstance(release, dict):
         version = release.get("version") or release.get("targetVersion")
@@ -126,8 +134,19 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
         ]
 
     @staticmethod
+    def latest_release(releases):
+        """The highest release by version number, so the choice does not depend on list order.
+
+        Falls back to the first one when a version is not numeric.
+        """
+        keys = [_version_key(r) for r in releases]
+        if releases and all(k is not None for k in keys):
+            return releases[keys.index(max(keys))]
+        return releases[0] if releases else None
+
+    @staticmethod
     def select_release(releases, requested=None):
-        """Return the requested release, or the first available one."""
+        """Return the requested release, or the latest available one."""
         if requested:
             for release in releases:
                 if release_version(release) == str(requested):
@@ -141,7 +160,7 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
             raise FleetLcmError(
                 "No target upgrade versions found. Ensure your software depot metadata is synced."
             )
-        return releases[0]
+        return MgmtComponentsUpgradeClient.latest_release(releases)
 
     @staticmethod
     def desired_state(release):

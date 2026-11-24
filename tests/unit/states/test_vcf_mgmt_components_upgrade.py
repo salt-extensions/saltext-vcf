@@ -8,6 +8,7 @@ from saltext.vcf.states import vcf_mgmt_components_upgrade as st
 STATES = {
     "ready_validated": "validate_ready",
     "plan_configured": "configure_plan",
+    "latest_version_selected": "select_latest_version",
     "component_validated": "validate_component",
     "component_prechecked": "precheck_component",
     "component_upgraded": "upgrade_component",
@@ -207,3 +208,23 @@ def test_a_failed_precheck_returns_its_errors_in_comment_changes_and_event(event
     tag, end = events[-1]
     assert tag == "vcf/mgmt-upgrade/ops/precheck/end"
     assert end["result"] is False and end["errors"] == [issue]
+
+
+def test_selecting_the_latest_version_sends_its_own_progress_events(events, monkeypatch):
+    monkeypatch.setitem(
+        st.__salt__,
+        "vcf_mgmt_components_upgrade.select_latest_version",
+        lambda **_k: {
+            "success": True,
+            "changed": True,
+            "comment": "Latest version 9.1.2.0 selected on plan p1",
+            "data": {"plan_id": "p1", "target_version": "9.1.2.0", "components": ["OPS"]},
+        },
+    )
+    ret = st.latest_version_selected("mgmt-components-upgrade-version-selected")
+    assert ret["result"] is True
+    assert [e[0] for e in events] == [
+        "vcf/mgmt-upgrade/all/select-version/start",
+        "vcf/mgmt-upgrade/all/select-version/end",
+    ]
+    assert events[1][1]["data"] == {"plan_id": "p1", "target_version": "9.1.2.0"}

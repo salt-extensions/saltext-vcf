@@ -40,14 +40,18 @@ mgmt-components-upgrade-ready:
     - plan_id: {{ up.plan_id }}
     {% endif %}
 
-mgmt-components-upgrade-plan-configured:
-  vcf_mgmt_components_upgrade.plan_configured:
+# Select the latest version first, as choosing it in the VCF Operations UI does (Build > Lifecycle >
+# VCF Management > Upgrade): the plan is patched to the latest release and must be READY on it before
+# any component starts.
+mgmt-components-upgrade-version-selected:
+  vcf_mgmt_components_upgrade.latest_version_selected:
     - host: {{ conn.host }}
     - ops_host: {{ conn.ops_host }}
     - username: {{ conn.username }}
     - password: {{ conn.password }}
     - verify_ssl: {{ conn.verify_ssl }}
     - events: {{ up.events }}
+    - force: {{ up.reselect_latest }}
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}
@@ -59,13 +63,13 @@ mgmt-components-upgrade-plan-configured:
     - require:
       - vcf_mgmt_components_upgrade: mgmt-components-upgrade-ready
 
-# Chain the components in the mandatory order. The first one waits for the plan; each other one
+# Chain the components in the mandatory order. The first one waits for the version selection; each other one
 # waits for the whole SLS of the component before it.
 extend:
   mgmt-upgrade-sddc-lcm-validate:
     vcf_mgmt_components_upgrade.component_validated:
       - require:
-        - vcf_mgmt_components_upgrade: mgmt-components-upgrade-plan-configured
+        - vcf_mgmt_components_upgrade: mgmt-components-upgrade-version-selected
   mgmt-upgrade-vcf-ops-validate:
     vcf_mgmt_components_upgrade.component_validated:
       - require:

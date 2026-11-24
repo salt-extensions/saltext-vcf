@@ -5,6 +5,23 @@ a time in a fixed order. `mgmt-components-upgrade.sls` includes one SLS per comp
 precheck, upgrade, report) and chains them. Run a single component with
 `state.apply mgmt-components-upgrade.<slug>`.
 
+## It starts by selecting the latest version
+
+Before any component is touched, the first state (`mgmt-components-upgrade-version-selected`) selects
+the latest release on the upgrade plan, which is what choosing the version in the VCF Operations UI
+(Build > Lifecycle > VCF Management > Upgrade) does and what `select-latest-version-vcf-ops.sh` scripts:
+it finds the upgrade plan, takes the latest release from `target-versions` (the highest version number,
+whatever order the appliance lists them in), builds the desired software (every component at its newest
+version), PATCHes the plan, and waits until the plan is `READY` on that release. Only then does the
+first component start, so the plan statuses the component steps rely on are current.
+
+- The selection is submitted even when the plan already targets the release, as the UI does. Set
+  `upgrade.reselect_latest: false` to leave an up-to-date plan alone. If the appliance refuses a redundant
+  re-selection (HTTP 4xx) that is tolerated, because the plan already targets the release; a refusal when
+  the plan does not yet target it stops the run.
+- `upgrade.target_version` selects that release instead of the latest, and `upgrade.plan_id` pins the plan.
+- `upgrade_vcf_management_components.sh` does the same first (`RESELECT_LATEST=false` to skip it).
+
 ## Tracking progress from the master
 
 Every state fires an event to the master's event bus when it starts and when it ends:

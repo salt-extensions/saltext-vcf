@@ -126,6 +126,81 @@ def validate_ready(target_version=None, order=None, plan_id=None, **kwargs):
     )
 
 
+def select_latest_version(
+    target_version=None,
+    plan_id=None,
+    force=True,
+    timeout_seconds=3600,
+    poll_interval_seconds=15,
+    dry_run=False,
+    **kwargs,
+):
+    """Select the latest release as the plan's target, as choosing it in the UI does.
+
+    Same steps as ``select-latest-version-vcf-ops.sh``: find the upgrade plan, take the latest release
+    from ``target-versions``, build its desired software (every component at its newest version) and
+    PATCH the plan, then wait for the plan to be ``READY`` on that release. ``target_version`` selects
+    that release instead of the latest.
+
+    With ``force`` (the default) the selection is submitted even when the plan already targets the
+    release, like the script and the UI do; that refreshes the plan's per-component status. If the
+    appliance refuses such a redundant re-selection (HTTP 4xx), that is tolerated: the plan already
+    targets the release. Without ``force`` an up-to-date plan is left alone.
+    """
+    client = _client(**kwargs)
+    release = client.select_release(client.list_releases(), target_version)
+    plan, plan_warnings = client.select_plan(client.list_plans(), plan_id)
+    desired = client.desired_state(release)
+    target = release_version(release)
+    previous = (((plan.get("spec") or {}).get("desiredSoftware")) or {}).get("version")
+    already = client.plan_matches(plan, desired)
+    data = {
+        "plan_id": plan["id"],
+        "target_version": target,
+        "previous_version": previous,
+        "already_selected": already,
+        "components": [c["type"] for c in desired["spec"]["desiredSoftware"]["components"]],
+        "warnings": plan_warnings,
+    }
+    for warning in plan_warnings:
+        log.warning(warning)
+    if already and not as_bool(force, True):
+        return _result(
+            False, f"Latest version {target} is already selected on plan {plan['id']}", data
+        )
+    if as_bool(dry_run, False):
+        return _result(
+            not already,
+            f"Latest version {target} would be selected on plan {plan['id']}"
+            + (" (already selected; it would be re-submitted)" if already else ""),
+            data,
+        )
+    timeout, poll = as_int(timeout_seconds, 3600), as_int(poll_interval_seconds, 15)
+    try:
+        task_id = client.set_desired_state(plan["id"], desired)
+    except FleetLcmError as exc:
+        if already and exc.status_code and 400 <= exc.status_code < 500:
+            log.warning(
+                "Re-selecting %s on plan %s was refused (%s); it is already selected",
+                target,
+                plan["id"],
+                exc,
+            )
+            return _result(
+                False, f"Latest version {target} is already selected on plan {plan['id']}", data
+            )
+        raise
+    if task_id:
+        data["task"] = client.wait_for_task(task_id, timeout, poll)
+    data["plan"] = client.wait_for_plan_ready(plan["id"], desired, timeout, poll)
+    comment = f"Latest version {target} selected on plan {plan['id']}"
+    if previous and previous != target:
+        comment += f" (was {previous})"
+    elif already:
+        comment += " (re-selected; it was already the target)"
+    return _result(not already, comment, data)
+
+
 def configure_plan(
     target_version=None,
     order=None,

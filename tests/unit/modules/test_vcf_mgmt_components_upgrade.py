@@ -427,3 +427,106 @@ def test_plan_wide_apply_names_the_failed_component_too(fake):
     ):
         mod.apply_upgrade()
     assert _steps(fake) == [("precheck", "s")]
+
+
+# ---- select the latest version first ---------------------------------------------------------------
+
+
+def _current_plan(fake, monkeypatch, version="9.1.0"):
+    """A plan that already targets the release."""
+    desired = MgmtComponentsUpgradeClient.desired_state(RELEASE)["spec"]["desiredSoftware"]
+    plan = {
+        "id": "p1",
+        "status": "READY",
+        "spec": {"desiredSoftware": {**desired, "version": version}},
+    }
+    monkeypatch.setattr(fake, "list_plans", lambda: [plan])
+
+
+def test_select_latest_version_patches_a_stale_plan_and_waits_for_it_to_be_ready(fake):
+    res = mod.select_latest_version()
+    assert fake.calls == [("plan", "p1", "9.1.0"), ("plan-ready", "p1")]
+    assert res["changed"] is True and "Latest version 9.1.0 selected on plan p1" in res["comment"]
+    assert res["data"]["already_selected"] is False and res["data"]["plan"]["status"] == "READY"
+    assert res["data"]["components"] == ["VCF_FLEET_DEPOT", "VSP", "VCF_SDDC_LCM"]
+
+
+def test_it_reports_the_version_it_replaced(fake, monkeypatch):
+    plan = {"id": "p1", "spec": {"desiredSoftware": {"version": "9.0.0", "components": []}}}
+    monkeypatch.setattr(fake, "list_plans", lambda: [plan])
+    res = mod.select_latest_version()
+    assert res["data"]["previous_version"] == "9.0.0" and "(was 9.0.0)" in res["comment"]
+
+
+def test_it_reselects_even_when_the_plan_already_targets_the_release(fake, monkeypatch):
+    """Like the script and the UI: always submit the selection, not only when something differs."""
+    _current_plan(fake, monkeypatch)
+    res = mod.select_latest_version()
+    assert fake.calls == [("plan", "p1", "9.1.0"), ("plan-ready", "p1")]
+    assert res["changed"] is False and "re-selected" in res["comment"]
+
+
+def test_force_false_leaves_an_up_to_date_plan_alone(fake, monkeypatch):
+    _current_plan(fake, monkeypatch)
+    res = mod.select_latest_version(force=False)
+    assert fake.calls == [] and res["changed"] is False and "already selected" in res["comment"]
+    assert mod.select_latest_version(force="false")["changed"] is False  # pillar strings work too
+
+
+def test_a_refused_redundant_reselect_is_not_fatal_when_the_plan_already_targets_it(
+    fake, monkeypatch
+):
+    _current_plan(fake, monkeypatch)
+
+    def refuse(plan_id, desired):
+        raise FleetLcmError("HTTP 409: nothing to change", status_code=409)
+
+    monkeypatch.setattr(fake, "set_desired_state", refuse)
+    res = mod.select_latest_version()
+    assert (
+        res["success"] is True and res["changed"] is False and "already selected" in res["comment"]
+    )
+
+
+def test_a_refused_selection_is_fatal_when_the_plan_does_not_target_it(fake, monkeypatch):
+    def refuse(plan_id, desired):
+        raise FleetLcmError("HTTP 403: role not authorized", status_code=403)
+
+    monkeypatch.setattr(fake, "set_desired_state", refuse)
+    with pytest.raises(FleetLcmError, match="403"):
+        mod.select_latest_version()
+
+
+def test_server_errors_are_never_swallowed(fake, monkeypatch):
+    _current_plan(fake, monkeypatch)
+
+    def broken(plan_id, desired):
+        raise FleetLcmError("HTTP 500", status_code=500)
+
+    monkeypatch.setattr(fake, "set_desired_state", broken)
+    with pytest.raises(FleetLcmError, match="500"):
+        mod.select_latest_version()
+
+
+def test_select_latest_version_dry_run_submits_nothing(fake, monkeypatch):
+    res = mod.select_latest_version(dry_run=True)
+    assert res["changed"] is True and "would be selected" in res["comment"] and fake.calls == []
+    _current_plan(fake, monkeypatch)
+    res = mod.select_latest_version(dry_run=True)
+    assert (
+        res["changed"] is False and "would be re-submitted" in res["comment"] and fake.calls == []
+    )
+
+
+def test_a_pinned_target_version_is_selected_instead_of_the_latest(fake):
+    with pytest.raises(FleetLcmError, match="not available"):
+        mod.select_latest_version(target_version="8.0")
+    assert fake.calls == []
+
+
+def test_plan_id_is_honoured_and_a_choice_between_plans_is_reported(fake, monkeypatch):
+    monkeypatch.setattr(fake, "list_plans", lambda: [{"id": "p1"}, {"id": "p2"}])
+    res = mod.select_latest_version(plan_id="p2")
+    assert res["data"]["plan_id"] == "p2" and ("plan", "p2", "9.1.0") in fake.calls
+    res = mod.select_latest_version()
+    assert any("2 upgrade plans" in w for w in res["data"]["warnings"])

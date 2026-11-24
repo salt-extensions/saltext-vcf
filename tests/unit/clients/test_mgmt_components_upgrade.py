@@ -332,3 +332,30 @@ def test_component_problem_explains_status_messages_and_dependencies(client):
     )
     assert text == "status INELIGIBLE; ERROR: OPS must be upgraded first; depends on OPS"
     assert client.component_problem({"status": "PENDING"}) == "status PENDING"
+
+
+# ---- latest release --------------------------------------------------------------------------------
+
+
+def _rel(version):
+    return {"version": version, "components": [{"type": "OPS", "versions": [version + ".1"]}]}
+
+
+def test_latest_release_is_the_highest_version_whatever_the_list_order(client):
+    ordered = [_rel("9.1.2.0"), _rel("9.1.1.0"), _rel("9.0.9.0")]
+    assert client.latest_release(ordered)["version"] == "9.1.2.0"
+    assert client.latest_release(list(reversed(ordered)))["version"] == "9.1.2.0"
+    # numeric, not alphabetical: 9.1.10.0 is newer than 9.1.9.0
+    assert client.latest_release([_rel("9.1.9.0"), _rel("9.1.10.0")])["version"] == "9.1.10.0"
+    assert client.select_release(list(reversed(ordered)))["version"] == "9.1.2.0"
+
+
+def test_latest_release_falls_back_to_the_first_when_versions_are_not_numeric(client):
+    odd = [_rel("9.1.2.0"), {"version": "9.2-beta", "components": []}]
+    assert client.latest_release(odd)["version"] == "9.1.2.0"
+    assert client.latest_release([]) is None
+
+
+def test_a_requested_version_still_wins_over_the_latest(client):
+    releases = [_rel("9.1.2.0"), _rel("9.1.1.0")]
+    assert client.select_release(releases, "9.1.1.0")["version"] == "9.1.1.0"

@@ -9,7 +9,7 @@ connection:
   verify_ssl: false
 
 upgrade:
-  # null selects the first available target version
+  # null selects the latest available release (highest version)
   target_version: null
   # null picks the newest READY upgrade plan; set an id to pin one when several exist
   plan_id: null
@@ -24,3 +24,6 @@ upgrade:
   scope_wait_seconds: 15
   # fire vcf/mgmt-upgrade/<component>/<step>/<start|end> progress events to the master's event bus
   events: true
+  # re-select the latest version on the plan even when it already targets it (as the UI does);
+  # false leaves an up-to-date plan alone
+  reselect_latest: true
