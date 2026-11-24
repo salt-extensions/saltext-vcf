@@ -1,0 +1,59 @@
+{#- Emits one VCF component: a gate state, then one upgrade state per configured entry.
+
+    - vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
+      previous component, so each component SLS also runs alone.
+    - Not configured in pillar: only a no-op "not configured" state is emitted.
+    - vcf-upgrade-<slug>[-<cluster>]: vcf_upgrade.upgraded with skip_inapplicable, so a
+      component that is absent from the domain or already at the target is skipped, and a
+      rerun resumes from its own checkpoint. Each component (and HOST cluster) has its own
+      checkpoint file. -#}
+{% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
+
+{% macro component(slug, ctype) %}
+vcf-upgrade-{{ slug }}-gate:
+  test.succeed_without_changes:
+    - name: "VCF upgrade {{ ctype }}: ready to start"
+
+{% set entries = [] %}
+{% for entry in by_type.get(ctype, []) %}
+{%   if ctype == 'HOST' %}
+{%     for cluster in entry.get('clusters', []) %}
+{%       set options = dict(entry.get('options') or {}) %}
+{%       set _ = options.update({'cluster_id': cluster.cluster_id, 'personality_id': cluster.personality_id}) %}
+{%       set _ = entries.append({'entry': entry, 'options': options, 'suffix': cluster.cluster_id}) %}
+{%     endfor %}
+{%   else %}
+{%     set _ = entries.append({'entry': entry, 'options': entry.get('options') or {}, 'suffix': ''}) %}
+{%   endif %}
+{% endfor %}
+
+{% if not entries %}
+vcf-upgrade-{{ slug }}:
+  test.succeed_without_changes:
+    - name: "VCF upgrade {{ ctype }}: not configured, skipped"
+    - require:
+      - test: vcf-upgrade-{{ slug }}-gate
+{% endif %}
+
+{% for item in entries %}
+{%   set entry = item.entry %}
+vcf-upgrade-{{ slug }}{{ '-' ~ item.suffix if item.suffix else '' }}:
+  vcf_upgrade.upgraded:
+    - component_type: {{ ctype | tojson }}
+    - target_version: {{ (entry.get('target_build') or entry.get('target_version') or cfg.target_build or cfg.target_version) | tojson }}
+    - domain_id: {{ (entry.get('domain_id') or cfg.domain_id) | tojson }}
+    - options: {{ item.options | tojson }}
+{%   if entry.get('draft_mode') is not none %}
+    - draft_mode: {{ entry.draft_mode | tojson }}
+{%   endif %}
+{%   if entry.get('schedule_for_later') %}
+    - schedule_for_later: true
+    - scheduled_timestamp: {{ entry.get('scheduled_timestamp') | tojson }}
+{%   endif %}
+    - checkpoint_file: {{ (cfg.checkpoint_file ~ '.' ~ slug ~ ('.' ~ item.suffix if item.suffix else '') if cfg.checkpoint_file else none) | tojson }}
+    - profile: {{ cfg.profile | tojson }}
+    - skip_inapplicable: true
+    - require:
+      - test: vcf-upgrade-{{ slug }}-gate
+{% endfor %}
+{% endmacro %}

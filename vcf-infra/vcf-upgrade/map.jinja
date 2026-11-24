@@ -1,2 +1,14 @@
 {% import_yaml "vcf-upgrade/defaults.yaml" as defaults %}
 {% set cfg = salt['pillar.get']('saltext.vcf:vcf_upgrade', default=defaults, merge=True) %}
+
+{#- Group the requested components by type. Without an explicit `sequence`, the single
+    `component_type` request is used. A component with no entry is skipped by its SLS. -#}
+{% set items = cfg.sequence if cfg.sequence is not none else [{'type': cfg.component_type, 'options': cfg.options}] %}
+{% set by_type = {} %}
+{% for raw in items %}
+{%   set entry = {'type': raw} if raw is string else raw %}
+{%   if entry.get('enabled', true) %}
+{%     set ctype = entry.type | upper %}
+{%     set _ = by_type.setdefault(ctype, []).append(entry) %}
+{%   endif %}
+{% endfor %}

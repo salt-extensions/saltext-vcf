@@ -615,6 +615,55 @@ def test_create_only_draft_then_resume_full_workflow(workflow):
     obj.execute_upgrade.assert_called_once()
 
 
+def test_skip_inapplicable_skips_absent_or_current_component(workflow):
+    orch, obj = workflow
+    obj.inapplicable_reason = Mock(return_value="NSX is not deployed in the domain")
+    spec = {"type": "NSX_EDGE", "skip_inapplicable": True}
+    result = orch.sequence([spec], "9.1.0-123")
+    assert result["changed"] is False
+    assert result["data"]["sequence"][0]["skipped"] is True
+    obj.create_upgrade.assert_not_called()
+    obj.find_bundle.assert_not_called()
+
+
+def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(workflow):
+    orch, obj = workflow
+    obj.inapplicable_reason = Mock(return_value=None)
+    spec = {"type": "SDDC_MANAGER", "skip_inapplicable": True}
+    assert orch.sequence([spec], "9.1.0-123")["changed"] is True
+    obj.create_upgrade.assert_called_once()
+    # Checkpointed progress is never re-evaluated; the finished component is just verified.
+    obj.inapplicable_reason.reset_mock()
+    assert orch.sequence([spec], "9.1.0-123")["changed"] is False
+    obj.inapplicable_reason.assert_not_called()
+    obj.create_upgrade.assert_called_once()
+
+
+def test_without_skip_flag_applicability_is_not_checked(workflow):
+    orch, obj = workflow
+    obj.inapplicable_reason = Mock(return_value="never used")
+    orch.sequence(["SDDC_MANAGER"], "9.1.0-123")
+    obj.inapplicable_reason.assert_not_called()
+
+
+def test_inapplicable_reason_covers_absent_and_current(provider):
+    def with_domain(**domain):
+        provider.client.get = Mock(return_value=domain)
+        provider.find_bundle = Mock(return_value=bundle())
+        provider.validate_post_upgrade = Mock(return_value={"healthy": False})
+
+    with_domain()
+    assert "NSX" in provider.inapplicable_reason("NSX_EDGE", "d", "9.1.0-123")
+    assert "vCenter" in provider.inapplicable_reason("VCENTER", "d", "9.1.0-123")
+    with_domain(vcenters=[{"id": "vc"}])
+    assert provider.inapplicable_reason("VCENTER", "d", "9.1.0-123") is None
+    provider.validate_post_upgrade.return_value = {"healthy": True, "expectedVersion": "9.1.0"}
+    assert "already at 9.1.0" in provider.inapplicable_reason("VCENTER", "d", "9.1.0-123")
+    provider.find_bundle.return_value = None
+    assert "HCX" in provider.inapplicable_reason("HCX", "d", "9.1.0-123")
+    assert provider.inapplicable_reason("VCENTER", "d", "9.1.0-123") is None
+
+
 def test_sequence_runs_in_fixed_component_order(workflow):
     orch, _obj = workflow
     host = {"type": "HOST", "options": {"cluster_id": "c1", "personality_id": "p1"}}

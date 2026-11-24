@@ -433,6 +433,32 @@ class VcfUpgradeOrchestrator:
         expanded.sort(key=lambda spec: COMPONENT_ORDER.index(spec["type"]))
         return expanded
 
+    def _inapplicable(self, expanded):
+        """Map name -> reason for ``skip_inapplicable`` specs that need no upgrade.
+
+        A component with checkpointed progress is never skipped here: it resumes, and a
+        completed one is verified by ``_component``.
+        """
+        wanted = [s for s in expanded if boolean(s.get("skip_inapplicable", False))]
+        if not wanted:
+            return {}
+        started = self._load().get("components", {})
+        skipped = {}
+        for spec in wanted:
+            if started.get(spec["name"], {}).get("phase"):
+                continue
+            domain_id = spec["domain_id"] or self.provider.management_domain_id()
+            reason = self.provider.inapplicable_reason(
+                spec["type"],
+                domain_id,
+                spec["target_version"],
+                (spec.get("options") or {}).get("cluster_id"),
+            )
+            if reason:
+                self.log.info("Skipping %s: %s", spec["name"], reason)
+                skipped[spec["name"]] = reason
+        return skipped
+
     def sequence(
         self,
         components,
@@ -466,8 +492,11 @@ class VcfUpgradeOrchestrator:
         if boolean(sync_depot) and not dry_run:
             # Refresh the catalog first so newly published bundles can be found below.
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
+        skipped = self._inapplicable(expanded)
         for spec in expanded:
             spec["domain_id"] = spec["domain_id"] or self.provider.management_domain_id()
+            if spec["name"] in skipped:
+                continue
             bundle = self.provider.find_bundle(spec["type"], spec["target_version"])
             if not bundle:
                 raise CommandExecutionError(f"No bundle found for {spec['name']}")
@@ -483,14 +512,20 @@ class VcfUpgradeOrchestrator:
             )
         identity = {"endpoint": self.provider.client.base_url, "sequence": expanded}
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        marks = {n: {"component": n, "skipped": True, "reason": r} for n, r in skipped.items()}
+        runnable = [spec for spec in expanded if spec["name"] not in skipped]
+        if not runnable:
+            return self.result(
+                False, "VCF upgrade skipped: nothing to upgrade", sequence=list(marks.values())
+            )
         if dry_run:
             state = self._load()
             if state.get("components") and state.get("fingerprint") != fingerprint:
                 raise CommandExecutionError(
                     "Checkpoint belongs to a different endpoint, target or sequence"
                 )
-            results = []
-            for spec in expanded:
+            results = list(marks.values())
+            for spec in runnable:
                 checkpoint = state.get("components", {}).get(spec["name"], {})
                 if checkpoint.get("phase") == "COMPLETED":
                     self._health(checkpoint, spec["type"], spec.get("options") or {})
@@ -519,11 +554,11 @@ class VcfUpgradeOrchestrator:
                     )
             state["fingerprint"] = fingerprint
             self._save(state)
-            results = [
+            results = list(marks.values()) + [
                 self._component(
                     spec, spec["target_version"], spec["domain_id"], life, state, create_only
                 )
-                for spec in expanded
+                for spec in runnable
             ]
         return self.result(
             any(r.get("changed") for r in results),

@@ -307,6 +307,45 @@ class VcfUpgradeProvider:
             "releasedDate": b.get("releasedDate"),
         }
 
+    def inapplicable_reason(self, component_type, domain_id, target_version, cluster_id=None):
+        """Return why a component needs no upgrade, or ``None`` when it should run.
+
+        A component is skipped when it is not part of the domain (no NSX, no vCenter, unknown
+        cluster, no HCX bundle) or when its inventory already reports the bundle's target version.
+        """
+        ctype = _component(component_type)
+        domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
+            "id"
+        ):
+            return "NSX is not deployed in the domain"
+        if ctype == "VCENTER" and not domain.get("vcenters"):
+            return "the domain has no vCenter"
+        if ctype == "HOST":
+            try:
+                cluster = self.client.get(f"/v1/clusters/{_id(cluster_id, 'cluster_id')}")
+            except SddcHttpError as exc:
+                if exc.status_code == 404:
+                    return f"cluster {cluster_id} does not exist"
+                raise
+            if (cluster.get("domain") or {}).get("id") != domain_id:
+                return f"cluster {cluster_id} is not in the domain"
+        bundle = self.find_bundle(ctype, target_version)
+        if not bundle:
+            # HCX has no inventory endpoint: no bundle for the target means it is not deployed.
+            return "no HCX bundle for the target; HCX is not deployed" if ctype == "HCX" else None
+        if ctype in {"HCX", "NSX_EDGE"}:
+            return None  # no inventory version to compare
+        try:
+            health = self.validate_post_upgrade(
+                domain_id, ctype, target_version, bundle_id=bundle["id"], cluster_id=cluster_id
+            )
+        except CommandExecutionError:
+            return None
+        if health.get("healthy"):
+            return f"already at {health.get('expectedVersion')}"
+        return None
+
     def _nsxt_fqdn(self, domain_id):
         d = self.client.get(f"/v1/domains/{domain_id}")
         return (d.get("nsxtCluster") or {}).get("vipFqdn")

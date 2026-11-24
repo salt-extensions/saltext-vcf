@@ -107,8 +107,11 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle test=tr
 salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 ```
 
-With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` provides
-the same single/sequence dispatch. `schedule_for_later` requires a timestamp;
+With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
+component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
+each with its own checkpoint. A component that is not configured, absent from the domain or
+already at the target is skipped, so a rerun resumes where the last run stopped; see the
+formula's README. `schedule_for_later` requires a timestamp;
 monitoring remains bounded by `upgrade_timeout_seconds`, so a distant schedule
 can time out locally without cancelling the remote upgrade.
 

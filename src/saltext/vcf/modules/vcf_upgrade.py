@@ -158,6 +158,7 @@ def _single(
     dry_run,
     create_only,
     kwargs,
+    skip_inapplicable=False,
 ):
     cfg = _u()
     merged = dict(cfg.get("options") or {})
@@ -172,9 +173,13 @@ def _single(
             else schedule_for_later
         ),
         "scheduled_timestamp": scheduled_timestamp or cfg.get("scheduled_timestamp"),
+        "skip_inapplicable": skip_inapplicable,
     }
     target = target_version or cfg.get("target_build") or cfg.get("target_version")
-    return _orch(checkpoint_file, spec["type"], target, **kwargs).sequence(
+    label = str(spec["type"]).upper()
+    if merged.get("cluster_id"):
+        label += "-" + str(merged["cluster_id"])  # one checkpoint per HOST cluster
+    return _orch(checkpoint_file, label, target, **kwargs).sequence(
         [spec],
         target,
         domain_id or cfg.get("domain_id"),
@@ -279,9 +284,13 @@ def run(
     options=None,
     checkpoint_file=None,
     dry_run=False,
+    skip_inapplicable=False,
     **kwargs,
 ):
     """Run/resume one component through download, precheck, execution and verification.
+
+    With ``skip_inapplicable`` a component that is not in the domain, or is already at the
+    target, is skipped instead of failing.
 
     CLI Example:
 
@@ -301,6 +310,7 @@ def run(
         dry_run,
         False,
         kwargs,
+        skip_inapplicable,
     )
 
 

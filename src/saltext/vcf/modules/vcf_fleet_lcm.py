@@ -71,6 +71,18 @@ def validate_ready(target_version=None, **kwargs):
     """Authenticate and confirm an upgrade target is available."""
     client = _client(**kwargs)
     system = client.get_system()
+    current = client.current_version(system)
+    if target_version and current and str(current) == str(target_version):
+        # An upgraded system no longer lists its own version as an available target.
+        return _result(
+            False,
+            f"Fleet Lifecycle is already at {target_version}",
+            {
+                "current_version": current,
+                "target_version": str(target_version),
+                "available_versions": client.available_versions(system),
+            },
+        )
     target = client.select_target_version(system, target_version)
     return _result(
         False,
@@ -86,8 +98,11 @@ def validate_ready(target_version=None, **kwargs):
 def _plan_or_apply(kind, target_version, timeout_seconds, poll_interval_seconds, dry_run, kwargs):
     client = _client(**kwargs)
     system = client.get_system()
-    target = client.select_target_version(system, target_version)
     current = client.current_version(system)
+    if target_version and current and str(current) == str(target_version):
+        data = {"current_version": current, "target_version": str(target_version)}
+        return _result(False, f"Fleet Lifecycle is already at {target_version}", data)
+    target = client.select_target_version(system, target_version)
     data = {"current_version": current, "target_version": target}
     if current and str(current) == target:
         return _result(False, f"Fleet Lifecycle is already at {target}", data)
