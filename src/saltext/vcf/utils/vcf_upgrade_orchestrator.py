@@ -391,10 +391,10 @@ class VcfUpgradeOrchestrator:
                 raise CommandExecutionError("Sequence component names must be unique")
             keys.add(spec["name"])
             target = spec.get("target_build") or spec.get("target_version") or target_version
-            if not target:
-                raise CommandExecutionError(f"No target configured for {spec['name']}")
-            _version(target)
-            spec["target_version"] = target
+            if target:
+                _version(target)
+            # No target: the newest depot bundle is chosen in _resolve_targets.
+            spec["target_version"] = target or None
             spec["domain_id"] = spec.get("domain_id") or domain_id
             draft = spec.get("draft_mode")
             if draft is not None and boolean(draft) != (spec["type"] != "SDDC_MANAGER"):
@@ -432,6 +432,33 @@ class VcfUpgradeOrchestrator:
         # (e.g. several HOST clusters) keep the order they were given in.
         expanded.sort(key=lambda spec: COMPONENT_ORDER.index(spec["type"]))
         return expanded
+
+    def _resolve_targets(self, expanded):
+        """Fill in the target of specs that have none; return name -> reason for those to skip.
+
+        A component with checkpointed progress keeps its recorded target, so a newer depot
+        build never changes an upgrade already under way. Otherwise the newest bundle in the
+        depot is used. No bundle means a ``skip_inapplicable`` component is skipped (it is not
+        in this release, for example HCX) and any other component is an error.
+        """
+        missing = [s for s in expanded if not s.get("target_version")]
+        if not missing:
+            return {}
+        started = self._load().get("components", {})
+        skipped = {}
+        for spec in missing:
+            target = started.get(spec["name"], {}).get("targetVersion")
+            if not target:
+                bundle = self.provider.latest_bundle(spec["type"])
+                target = bundle.get("version") if bundle else None
+            if target:
+                self.log.info("Using target %s for %s", target, spec["name"])
+                spec["target_version"] = target
+            elif boolean(spec.get("skip_inapplicable", False)):
+                skipped[spec["name"]] = "no bundle in the depot; component is not available"
+            else:
+                raise CommandExecutionError(f"No target configured for {spec['name']}")
+        return skipped
 
     def _inapplicable(self, expanded):
         """Map name -> reason for ``skip_inapplicable`` specs that need no upgrade.
@@ -492,7 +519,8 @@ class VcfUpgradeOrchestrator:
         if boolean(sync_depot) and not dry_run:
             # Refresh the catalog first so newly published bundles can be found below.
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
-        skipped = self._inapplicable(expanded)
+        skipped = self._resolve_targets(expanded)
+        skipped.update(self._inapplicable([s for s in expanded if s["name"] not in skipped]))
         for spec in expanded:
             spec["domain_id"] = spec["domain_id"] or self.provider.management_domain_id()
             if spec["name"] in skipped:

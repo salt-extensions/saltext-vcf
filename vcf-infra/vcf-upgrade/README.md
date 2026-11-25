@@ -43,5 +43,16 @@ when `checkpoint_file` is set. Per component, the run:
   and `NSX_EDGE` have no inventory version, so a rerun relies on the checkpoint;
 - resumes an interrupted component from its checkpoint, and only verifies a finished one.
 
+A skipped component never blocks the next one: the run moves on in the fixed order.
+
+## Target build
+
+`target_build` (or `target_version`) is optional per entry. Without one, the newest bundle of
+that component in the depot is used (after the online depot sync). A component with no bundle
+in the depot (for example HCX) is skipped. Once a component has started, its recorded target is
+kept on reruns, so a newer build published mid-upgrade does not change it; remove that
+component's checkpoint to pick up a newer build. Without a target the checkpoint is named
+`<host>-<type>-latest.json`.
+
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.

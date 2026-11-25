@@ -232,6 +232,22 @@ class VcfUpgradeProvider:
                 return b
         return matches[0] if matches else None
 
+    def latest_bundle(self, component_type):
+        """Return the newest bundle of a component in the depot, or ``None``."""
+        component_type = _api_component(component_type)
+        best, best_key = None, None
+        for b in self.client.elements("/v1/bundles"):
+            if component_type not in _bundle_types(b):
+                continue
+            try:
+                parts, build = _version(b.get("version"))
+            except CommandExecutionError:
+                continue  # a bundle with a non-release version cannot be ranked
+            key = (parts, int(build) if str(build).isdigit() else 0)
+            if best is None or key > best_key:
+                best, best_key = b, key
+        return best
+
     def ensure_bundle_download(self, component_type, target_version=None):
         existing = self.find_bundle(component_type, target_version, "SUCCESSFUL")
         if existing:

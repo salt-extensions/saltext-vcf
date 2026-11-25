@@ -179,7 +179,8 @@ def _single(
     label = str(spec["type"]).upper()
     if merged.get("cluster_id"):
         label += "-" + str(merged["cluster_id"])  # one checkpoint per HOST cluster
-    return _orch(checkpoint_file, label, target, **kwargs).sequence(
+    # Without a target the newest depot bundle is used; name the checkpoint "latest".
+    return _orch(checkpoint_file, label, target or "latest", **kwargs).sequence(
         [spec],
         target,
         domain_id or cfg.get("domain_id"),

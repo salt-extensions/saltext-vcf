@@ -639,6 +639,51 @@ def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(wo
     obj.create_upgrade.assert_called_once()
 
 
+def test_no_target_uses_latest_depot_bundle(workflow):
+    orch, obj = workflow
+    obj.inapplicable_reason = Mock(return_value=None)
+    obj.latest_bundle = Mock(return_value=bundle(version="9.1.0-456"))
+    result = orch.sequence([{"type": "SDDC_MANAGER", "skip_inapplicable": True}], None)
+    assert result["changed"] is True
+    obj.latest_bundle.assert_called_once_with("SDDC_MANAGER")
+    assert obj.find_bundle.call_args.args[:2] == ("SDDC_MANAGER", "9.1.0-456")
+
+
+def test_no_target_and_no_bundle_skips_component_or_fails(workflow):
+    orch, obj = workflow
+    obj.latest_bundle = Mock(return_value=None)
+    result = orch.sequence([{"type": "HCX", "skip_inapplicable": True}], None)
+    assert result["data"]["sequence"][0]["skipped"] is True
+    obj.create_upgrade.assert_not_called()
+    with pytest.raises(Exception, match="No target configured"):
+        orch.sequence(["HCX"], None)
+
+
+def test_started_component_keeps_its_checkpointed_target(workflow):
+    orch, obj = workflow
+    obj.inapplicable_reason = Mock(return_value=None)
+    obj.latest_bundle = Mock(return_value=bundle(version="9.1.0-123"))
+    spec = {"type": "SDDC_MANAGER", "skip_inapplicable": True}
+    orch.sequence([spec], None)
+    obj.latest_bundle.return_value = bundle(version="9.2.0-999")  # newer build appears later
+    assert orch.sequence([dict(spec)], None)["changed"] is False
+    obj.create_upgrade.assert_called_once()
+
+
+def test_latest_bundle_picks_newest_build_of_component(provider):
+    provider.client.elements = Mock(
+        return_value=[
+            bundle(version="9.0.0-100", bid="a"),
+            bundle(version="9.1.0-200", bid="b"),
+            bundle(version="9.1.0-1000", bid="c"),
+            bundle(version="9.1.0-300", component="HCX", bid="d"),
+        ]
+    )
+    assert provider.latest_bundle("SDDC_MANAGER")["id"] == "c"
+    assert provider.latest_bundle("HCX")["id"] == "d"
+    assert provider.latest_bundle("VCENTER") is None
+
+
 def test_without_skip_flag_applicability_is_not_checked(workflow):
     orch, obj = workflow
     obj.inapplicable_reason = Mock(return_value="never used")
