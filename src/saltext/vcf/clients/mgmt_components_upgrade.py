@@ -163,24 +163,51 @@ class MgmtComponentsUpgradeClient(FleetLcmClient):
         return MgmtComponentsUpgradeClient.latest_release(releases)
 
     @staticmethod
-    def desired_state(release):
-        """Every component of the release at its newest listed version.
+    def _highest(versions):
+        """The highest of a component's listed versions (numeric parts, others count as 0)."""
+        return max(
+            (str(v) for v in versions),
+            key=lambda v: tuple(int(p) if p.isdigit() else 0 for p in v.split(".")),
+        )
 
-        Only release components are sent: the plan may hold others (for example optional services)
-        that ``VCF_FLEET_ADMIN`` is not allowed to target, and sending them gets the PATCH a 403.
+    @staticmethod
+    def desired_state(release, plan=None, components=None):
+        """The desired software for ``release``: every component at its highest listed version.
+
+        With ``plan`` given, the component types on the plan that are not in the release are carried
+        over at the plan's version, as ``select-latest-version-vcf-ops.sh`` does ("Set to latest
+        versions"), so the plan keeps listing everything it had. ``components`` (the inventory) is an
+        optional extra source; the plan's version wins over the inventory's. Without them only release components are sent, which is the fallback for
+        appliances where ``VCF_FLEET_ADMIN`` may not target the extra types (HTTP 403).
         """
-        components = []
+        latest = {}
         for comp in release.get("components") or []:
-            if isinstance(comp, dict) and comp.get("versions"):
-                entry = {"type": comp.get("type"), "version": comp["versions"][0]}
-                if comp.get("publicName"):
-                    entry["publicName"] = comp["publicName"]
-                components.append(entry)
-        if not components:
+            if not isinstance(comp, dict) or not comp.get("type"):
+                continue
+            versions = comp.get("versions") or ([comp["version"]] if comp.get("version") else [])
+            if versions:
+                latest[comp["type"]] = MgmtComponentsUpgradeClient._highest(versions)
+        if not latest:
             raise FleetLcmError(f"Release {release_version(release)} lists no component versions.")
+        existing = {}
+        for comp in components or []:  # inventory
+            ctype, version = comp.get("componentType") or comp.get("type"), comp.get(
+                "version"
+            ) or comp.get("currentVersion")
+            if ctype and version:
+                existing[ctype] = version
+        for comp in (((plan or {}).get("spec") or {}).get("desiredSoftware") or {}).get(
+            "components"
+        ) or []:
+            if comp.get("type") and comp.get("version"):
+                existing[comp["type"]] = comp["version"]
+        entries = [{"type": t, "version": v} for t, v in latest.items()]
+        entries += [
+            {"type": t, "version": existing[t]} for t in sorted(existing) if t not in latest
+        ]
         return {
             "spec": {
-                "desiredSoftware": {"version": release_version(release), "components": components}
+                "desiredSoftware": {"version": release_version(release), "components": entries}
             }
         }
 

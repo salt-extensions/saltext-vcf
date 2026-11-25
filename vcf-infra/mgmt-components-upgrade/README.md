@@ -19,6 +19,11 @@ first component start, so the plan statuses the component steps rely on are curr
   `upgrade.reselect_latest: false` to leave an up-to-date plan alone. If the appliance refuses a redundant
   re-selection (HTTP 4xx) that is tolerated, because the plan already targets the release; a refusal when
   the plan does not yet target it stops the run.
+- Like the script ("Set to latest versions"), the plan keeps every component it already lists: release
+  components go to their highest version, the others stay at the plan's version. If the appliance
+  answers 403 to that (`VCF_FLEET_ADMIN` may not target some types) the selection is retried with the
+  release's components only. `upgrade.include_existing_components: false` sends only the release's
+  components from the start (script: `INCLUDE_EXISTING_COMPONENTS=false`).
 - `upgrade.target_version` selects that release instead of the latest, and `upgrade.plan_id` pins the plan.
 - `upgrade_vcf_management_components.sh` does the same first (`RESELECT_LATEST=false` to skip it).
 

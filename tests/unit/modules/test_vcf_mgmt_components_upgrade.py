@@ -50,7 +50,15 @@ class FakeClient:
         self.calls.append(("plan-ready", plan_id))
         return {"plan_id": plan_id, "status": "READY"}
 
+    patches = None
+    patch_errors = ()  # exceptions raised by successive set_desired_state calls
+
     def set_desired_state(self, plan_id, desired):
+        self.patches = (self.patches or []) + [desired]
+        if self.patch_errors:
+            error, self.patch_errors = self.patch_errors[0], self.patch_errors[1:]
+            if error:
+                raise error
         self.calls.append(("plan", plan_id, desired["spec"]["desiredSoftware"]["version"]))
 
     busy = ()
@@ -530,3 +538,91 @@ def test_plan_id_is_honoured_and_a_choice_between_plans_is_reported(fake, monkey
     assert res["data"]["plan_id"] == "p2" and ("plan", "p2", "9.1.0") in fake.calls
     res = mod.select_latest_version()
     assert any("2 upgrade plans" in w for w in res["data"]["warnings"])
+
+
+# ---- select the latest version: what is sent ------------------------------------------------------
+
+
+def _types(desired):
+    return [c["type"] for c in desired["spec"]["desiredSoftware"]["components"]]
+
+
+def _plan_with(fake, monkeypatch, components, version="9.0.0"):
+    plan = {
+        "id": "p1",
+        "status": "READY",
+        "spec": {"desiredSoftware": {"version": version, "components": components}},
+    }
+    monkeypatch.setattr(fake, "list_plans", lambda: [plan])
+
+
+def test_components_already_on_the_plan_are_kept_at_the_plans_version(fake, monkeypatch):
+    _plan_with(
+        fake,
+        monkeypatch,
+        [{"type": "VSP", "version": "1.0"}, {"type": "VCF_FLEET_LCM", "version": "9.1.2.0.379"}],
+    )
+    res = mod.select_latest_version()
+    assert _types(fake.patches[0]) == ["VCF_FLEET_DEPOT", "VSP", "VCF_SDDC_LCM", "VCF_FLEET_LCM"]
+    assert res["data"]["components"][-1] == "VCF_FLEET_LCM"
+
+
+def test_the_inventory_is_not_a_source_for_the_selection(fake):
+    fake.inventory.append(
+        {"id": "x", "componentType": "VCF_FLEET_LCM", "currentVersion": "9.1.2.0.379"}
+    )
+    mod.select_latest_version()
+    assert "VCF_FLEET_LCM" not in _types(fake.patches[0])
+
+
+def test_the_result_lists_target_version_in_plan_and_the_new_target(fake, monkeypatch):
+    _plan_with(
+        fake,
+        monkeypatch,
+        [{"type": "VSP", "version": "1.0"}, {"type": "VCF_FLEET_LCM", "version": "9.1.2.0.379"}],
+    )
+    versions = {
+        v["type"]: (v["from"], v["to"]) for v in mod.select_latest_version()["data"]["versions"]
+    }
+    assert versions["VSP"] == ("1.0", "2.0")  # updated to the release's highest
+    assert versions["VCF_SDDC_LCM"] == (None, "9.1.0")  # new in this release
+    assert versions["VCF_FLEET_LCM"] == ("9.1.2.0.379", "9.1.2.0.379")  # kept
+
+
+def test_include_existing_false_sends_only_the_release_components(fake, monkeypatch):
+    _plan_with(fake, monkeypatch, [{"type": "VCF_FLEET_LCM", "version": "1"}])
+    mod.select_latest_version(include_existing=False)
+    assert "VCF_FLEET_LCM" not in _types(fake.patches[0])
+
+
+def test_a_403_for_the_extra_types_falls_back_to_the_release_components_only(fake, monkeypatch):
+    _plan_with(fake, monkeypatch, [{"type": "VCF_SERVICE_VSAN_BACKEND", "version": "1"}])
+    fake.patch_errors = (
+        FleetLcmError("403 role not authorized for VCF_SERVICE_VSAN_BACKEND", status_code=403),
+    )
+    res = mod.select_latest_version()
+    assert len(fake.patches) == 2
+    assert "VCF_SERVICE_VSAN_BACKEND" in _types(
+        fake.patches[0]
+    ) and "VCF_SERVICE_VSAN_BACKEND" not in _types(fake.patches[1])
+    assert res["data"]["fallback_release_only"] == ["VCF_SERVICE_VSAN_BACKEND"]
+    assert (
+        "refused VCF_SERVICE_VSAN_BACKEND, so only the release's components were listed"
+        in res["comment"]
+    )
+    assert fake.calls == [("plan", "p1", "9.1.0"), ("plan-ready", "p1")]
+
+
+def test_a_403_with_nothing_extra_to_drop_is_a_real_failure(fake):
+    fake.patch_errors = (FleetLcmError("403", status_code=403),)
+    with pytest.raises(FleetLcmError, match="403"):
+        mod.select_latest_version()
+    assert len(fake.patches) == 1
+
+
+def test_other_errors_do_not_trigger_the_fallback(fake, monkeypatch):
+    _plan_with(fake, monkeypatch, [{"type": "EXTRA", "version": "1"}])
+    fake.patch_errors = (FleetLcmError("500", status_code=500),)
+    with pytest.raises(FleetLcmError, match="500"):
+        mod.select_latest_version()
+    assert len(fake.patches) == 1

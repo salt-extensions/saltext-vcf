@@ -52,6 +52,7 @@ mgmt-components-upgrade-version-selected:
     - verify_ssl: {{ conn.verify_ssl }}
     - events: {{ up.events }}
     - force: {{ up.reselect_latest }}
+    - include_existing: {{ up.include_existing_components }}
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}

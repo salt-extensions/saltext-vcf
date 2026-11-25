@@ -359,3 +359,46 @@ def test_latest_release_falls_back_to_the_first_when_versions_are_not_numeric(cl
 def test_a_requested_version_still_wins_over_the_latest(client):
     releases = [_rel("9.1.2.0"), _rel("9.1.1.0")]
     assert client.select_release(releases, "9.1.1.0")["version"] == "9.1.1.0"
+
+
+# ---- desired state: highest version, existing components ------------------------------------------
+
+
+def test_desired_state_takes_the_highest_listed_version_whatever_the_order(client):
+    release = {
+        "version": "9.1.2.0",
+        "components": [
+            {"type": "A", "versions": ["9.1.1.0100.5", "9.1.2.0.25930327", "9.1.2.0.9"]}
+        ],
+    }
+    comps = client.desired_state(release)["spec"]["desiredSoftware"]["components"]
+    assert comps == [{"type": "A", "version": "9.1.2.0.25930327"}]  # numeric: 25930327 > 9
+
+
+def test_desired_state_carries_over_deployed_components_the_release_lacks(client):
+    release = {"version": "9.1.2.0", "components": [{"type": "OPS", "versions": ["9.1.2.0.1"]}]}
+    plan = {
+        "spec": {
+            "desiredSoftware": {
+                "components": [
+                    {"type": "NSS", "version": "plan-1"},
+                    {"type": "OPS", "version": "old"},
+                ]
+            }
+        }
+    }
+    inventory = [
+        {"componentType": "NSS", "version": "inv-1"},
+        {"componentType": "VCF_FLEET_LCM", "version": "9.1.2.0.379"},
+        {"componentType": "OPS", "version": "9.1.1"},
+    ]
+    comps = client.desired_state(release, plan, inventory)["spec"]["desiredSoftware"]["components"]
+    # release components get the new version, the others keep theirs (the plan's wins over the inventory's)
+    assert comps == [
+        {"type": "OPS", "version": "9.1.2.0.1"},
+        {"type": "NSS", "version": "plan-1"},
+        {"type": "VCF_FLEET_LCM", "version": "9.1.2.0.379"},
+    ]
+    assert client.desired_state(release)["spec"]["desiredSoftware"]["components"] == [
+        {"type": "OPS", "version": "9.1.2.0.1"}
+    ]

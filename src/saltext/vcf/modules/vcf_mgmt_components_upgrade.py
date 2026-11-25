@@ -130,6 +130,7 @@ def select_latest_version(
     target_version=None,
     plan_id=None,
     force=True,
+    include_existing=True,
     timeout_seconds=3600,
     poll_interval_seconds=15,
     dry_run=False,
@@ -146,11 +147,20 @@ def select_latest_version(
     release, like the script and the UI do; that refreshes the plan's per-component status. If the
     appliance refuses such a redundant re-selection (HTTP 4xx), that is tolerated: the plan already
     targets the release. Without ``force`` an up-to-date plan is left alone.
+
+    Like the script ("Set to latest versions" then "Save"), every component already on the plan is kept:
+    those in the release at their highest version, the others (``include_existing``) at the plan's
+    version. If the appliance answers 403 to that
+    (``VCF_FLEET_ADMIN`` may not target some types), the selection is retried with the release's
+    components only.
     """
     client = _client(**kwargs)
     release = client.select_release(client.list_releases(), target_version)
     plan, plan_warnings = client.select_plan(client.list_plans(), plan_id)
-    desired = client.desired_state(release)
+    release_only = client.desired_state(release)
+    desired = (
+        client.desired_state(release, plan) if as_bool(include_existing, True) else release_only
+    )
     target = release_version(release)
     previous = (((plan.get("spec") or {}).get("desiredSoftware")) or {}).get("version")
     already = client.plan_matches(plan, desired)
@@ -162,6 +172,14 @@ def select_latest_version(
         "components": [c["type"] for c in desired["spec"]["desiredSoftware"]["components"]],
         "warnings": plan_warnings,
     }
+    on_plan = {
+        c.get("type"): c.get("version")
+        for c in ((plan.get("spec") or {}).get("desiredSoftware") or {}).get("components") or []
+    }
+    data["versions"] = [  # "Target version in plan" -> "New target version", as the UI lists them
+        {"type": c["type"], "from": on_plan.get(c["type"]), "to": c["version"]}
+        for c in desired["spec"]["desiredSoftware"]["components"]
+    ]
     for warning in plan_warnings:
         log.warning(warning)
     if already and not as_bool(force, True):
@@ -177,7 +195,24 @@ def select_latest_version(
         )
     timeout, poll = as_int(timeout_seconds, 3600), as_int(poll_interval_seconds, 15)
     try:
-        task_id = client.set_desired_state(plan["id"], desired)
+        try:
+            task_id = client.set_desired_state(plan["id"], desired)
+        except FleetLcmError as exc:
+            if exc.status_code != 403 or desired == release_only:
+                raise
+            dropped = sorted(
+                {c["type"] for c in desired["spec"]["desiredSoftware"]["components"]}
+                - {c["type"] for c in release_only["spec"]["desiredSoftware"]["components"]}
+            )
+            log.warning(
+                "The appliance refused the selection with the extra component types %s (%s); "
+                "retrying with the release's components only",
+                ", ".join(dropped),
+                exc,
+            )
+            desired = release_only
+            data["fallback_release_only"] = dropped
+            task_id = client.set_desired_state(plan["id"], desired)
     except FleetLcmError as exc:
         if already and exc.status_code and 400 <= exc.status_code < 500:
             log.warning(
@@ -198,6 +233,12 @@ def select_latest_version(
         comment += f" (was {previous})"
     elif already:
         comment += " (re-selected; it was already the target)"
+    if data.get("fallback_release_only"):
+        comment += (
+            "; the appliance refused {}, so only the release's components were listed".format(
+                ", ".join(data["fallback_release_only"])
+            )
+        )
     return _result(not already, comment, data)
 
 
