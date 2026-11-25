@@ -94,3 +94,43 @@ def test_sync_depot_metadata_waits_for_task(fake):
 def test_sync_depot_metadata_dry_run_submits_nothing(fake):
     assert mod.sync_depot_metadata(dry_run=True)["changed"] is True
     assert fake.submitted == []
+
+
+# ---- no target versions: already updated -----------------------------------------------------------
+
+
+@pytest.fixture
+def no_targets(fake, monkeypatch):
+    monkeypatch.setattr(fake, "available_versions", lambda s: [])
+    return fake
+
+
+def test_no_target_versions_means_already_updated_and_the_chain_moves_on(no_targets):
+    ready = mod.validate_ready()
+    assert ready["success"] is True and ready["changed"] is False
+    assert "considered already updated (current version 9.0.0)" in ready["comment"]
+    assert ready["data"]["up_to_date"] is True and ready["data"]["target_version"] is None
+    for step in (mod.configure_plan, mod.apply_upgrade):
+        res = step()
+        assert (
+            res["success"] is True
+            and res["changed"] is False
+            and "already updated" in res["comment"]
+        )
+    assert no_targets.submitted == []
+
+
+def test_full_upgrade_does_nothing_when_there_are_no_target_versions(no_targets):
+    res = mod.full_upgrade()
+    assert res["success"] is True and res["changed"] is False
+    assert res["data"]["ready"]["up_to_date"] is True and no_targets.submitted == []
+
+
+def test_dry_run_with_no_target_versions_changes_nothing(no_targets):
+    assert mod.configure_plan(dry_run=True)["changed"] is False
+
+
+def test_an_explicit_target_version_is_still_used_when_none_are_listed(no_targets):
+    """Only the 'nothing listed and nothing requested' case counts as updated."""
+    res = mod.configure_plan(target_version="9.1.2")
+    assert res["changed"] is True and no_targets.submitted == [("plan", "9.1.2")]

@@ -67,11 +67,37 @@ def get_system_info(**kwargs):
     return _client(**kwargs).get_system()
 
 
+def _up_to_date_data(client, system):
+    return {
+        "current_version": client.current_version(system),
+        "target_version": None,
+        "available_versions": [],
+        "up_to_date": True,
+    }
+
+
+def _no_targets(client, system, target_version):
+    """No target versions listed and none requested: an upgraded Fleet Lifecycle no longer lists any,
+    so this is treated as already updated instead of an error."""
+    return not target_version and not client.available_versions(system)
+
+
 def validate_ready(target_version=None, **kwargs):
-    """Authenticate and confirm an upgrade target is available."""
+    """Authenticate and confirm an upgrade target is available.
+
+    When Fleet Lifecycle lists no target versions (and none was requested) it is considered already
+    updated: the result is a success flagged ``up_to_date`` and the plan and apply steps do nothing.
+    """
     client = _client(**kwargs)
     system = client.get_system()
     current = client.current_version(system)
+    if _no_targets(client, system, target_version):
+        return _result(
+            False,
+            "No target versions are available; Fleet Lifecycle is considered already updated"
+            + (f" (current version {current})" if current else ""),
+            _up_to_date_data(client, system),
+        )
     if target_version and current and str(current) == str(target_version):
         # An upgraded system no longer lists its own version as an available target.
         return _result(
@@ -102,6 +128,12 @@ def _plan_or_apply(kind, target_version, timeout_seconds, poll_interval_seconds,
     if target_version and current and str(current) == str(target_version):
         data = {"current_version": current, "target_version": str(target_version)}
         return _result(False, f"Fleet Lifecycle is already at {target_version}", data)
+    if _no_targets(client, system, target_version):
+        return _result(
+            False,
+            f"No target versions are available; Fleet Lifecycle is already updated, no {kind} needed",
+            _up_to_date_data(client, system),
+        )
     target = client.select_target_version(system, target_version)
     data = {"current_version": current, "target_version": target}
     if current and str(current) == target:
@@ -136,6 +168,8 @@ def full_upgrade(
     target_version=None, timeout_seconds=7200, poll_interval_seconds=15, dry_run=False, **kwargs
 ):
     ready = validate_ready(target_version, **kwargs)
+    if ready["data"].get("up_to_date"):
+        return _result(False, ready["comment"], {"ready": ready["data"]})
     target = ready["data"]["target_version"]
     plan = configure_plan(target, timeout_seconds, poll_interval_seconds, dry_run, **kwargs)
     apply_ = apply_upgrade(target, timeout_seconds, poll_interval_seconds, dry_run, **kwargs)
