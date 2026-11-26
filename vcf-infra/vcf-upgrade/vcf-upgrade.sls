@@ -3,8 +3,9 @@
     Each component has its own SLS under vcf-upgrade/. They are included here and chained in
     the fixed order SDDC Manager, HCX, NSX Manager, vCenter, ESX hosts, NSX Edge: a component
     starts only after the previous component's SLS fully succeeded, and the first failure stops
-    the run. Components that are not configured, absent from the domain or already at the
-    target are skipped. Rerun to resume: finished components are skipped and an interrupted one
+    the run. The workflow skips unconfigured components, components without a matching
+    depot bundle, components absent from the domain and components already at the target.
+    Rerun to resume: finished components are skipped and an interrupted one
     continues from its checkpoint.
 
     Run a single component:  state.apply vcf-upgrade.<slug>   (e.g. vcenter)

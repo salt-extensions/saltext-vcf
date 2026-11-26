@@ -17,9 +17,11 @@ from contextlib import contextmanager
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
+from uuid import uuid4
 
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
+from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -29,6 +31,18 @@ from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 
 # Fixed execution order for a multi-component sequence, whatever order the caller lists.
 COMPONENT_ORDER = ("SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "VCENTER", "HOST", "NSX_EDGE")
+
+# The host SLS imports its image first. Each component then validates, prechecks, upgrades
+# and reports. "all" runs the upgrade workflow using the configured or checkpointed image.
+STAGES = ("all", "image", "validate", "precheck", "upgrade", "report")
+# Phases at or after a passed precheck.
+PRECHECKED = {
+    "PRECHECK_COMPLETED",
+    "EXECUTE_SUBMITTING",
+    "EXECUTING",
+    "UPGRADE_COMPLETED",
+    "COMPLETED",
+}
 
 # SDDC Manager services can restart right after an upgrade; retry read-only validation.
 HEALTH_RETRY_ATTEMPTS = 5
@@ -251,11 +265,71 @@ class VcfUpgradeOrchestrator:
         self._mark(state, key, "PRECHECK_COMPLETED")
         return started
 
-    def _component(self, spec, target, domain_id, lifecycle, state, create_only=False):
+    def _reported(self, spec, state):
+        """Verify a finished upgrade against the inventory (the ``report`` step)."""
+        ctype, key = spec["type"], spec["name"]
+        cp = state.get("components", {}).get(key, {})
+        if cp.get("phase") not in ("UPGRADE_COMPLETED", "COMPLETED"):
+            raise CommandExecutionError(
+                f"{key}: not upgraded yet (phase {cp.get('phase')}); run the upgrade step first"
+            )
+        plan = {k: cp[k] for k in ("domainId", "bundleId", "targetVersion")}
+        health = self._health(plan, ctype, spec.get("options") or {})
+        changed = cp["phase"] != "COMPLETED"
+        if changed:
+            self._mark(state, key, "COMPLETED", health=health)
+        return {
+            "component": key,
+            "targetVersion": plan["targetVersion"],
+            "status": "COMPLETED",
+            "health": health,
+            "changed": changed,
+        }
+
+    def _host_image(self, spec, bundle, state, prepare_host_image, dry_run=False):
+        key = spec["name"]
+        cp = state["components"].get(key, {})
+        if cp.get("personalityId"):
+            return {
+                "component": key,
+                "personalityId": cp["personalityId"],
+                "skipped": True,
+                "changed": False,
+            }
+        if cp.get("phase"):
+            raise CommandExecutionError(
+                f"{key}: image submission outcome is unknown; reconcile image "
+                f"{cp.get('imageName')} before retrying"
+            )
+        image_name = "esx-" + uuid4().hex[:16]
+        import_image = prepare_host_image(spec, bundle, image_name)
+        if dry_run:
+            return {"component": key, "dryRun": True, "changed": True}
+        self._mark(
+            state, key, "IMAGE_SUBMITTING", imageName=image_name, targetVersion=bundle["version"]
+        )
+        personality_id = _id(import_image(), "personality_id")
+        self._mark(state, key, "IMAGE_IMPORTED", personalityId=personality_id)
+        return {
+            "component": key,
+            "imageName": image_name,
+            "personalityId": personality_id,
+            "changed": True,
+        }
+
+    def _component(self, spec, target, domain_id, lifecycle, state, create_only=False, stage="all"):
         ctype, key = spec["type"], spec["name"]
         cp = state.get("components", {}).get(key, {})
         options = spec.get("options") or {}
         phase = cp.get("phase")
+        if stage == "report":
+            return self._reported(spec, state)
+        if "host_image" in spec:
+            if not cp.get("personalityId"):
+                raise CommandExecutionError(f"{key}: run the host image import step first")
+            options = dict(options, personality_id=cp["personalityId"])
+        if stage == "precheck" and phase in PRECHECKED:
+            return {"component": key, "skipped": True, "phase": phase, "changed": False}
         if phase in ("CREATING", "PRECHECK_SUBMITTING"):
             raise CommandExecutionError(
                 f"{key}: submission outcome is unknown; reconcile remote IDs in checkpoint before retrying"
@@ -282,6 +356,14 @@ class VcfUpgradeOrchestrator:
                 changed = (
                     self._precheck_before_create(state, key, plan, ctype, lifecycle) or changed
                 )
+            if stage == "precheck" and ctype == "SDDC_MANAGER":
+                # Creation starts the upgrade, so the precheck step ends here.
+                return {
+                    "component": key,
+                    "targetVersion": plan["targetVersion"],
+                    "status": "PRECHECK_COMPLETED",
+                    "changed": changed,
+                }
             self._mark(state, key, "CREATING", **plan)
             created = self.provider.create_upgrade(
                 domain_id=plan["domainId"],
@@ -331,6 +413,14 @@ class VcfUpgradeOrchestrator:
             if result.get("failed"):
                 raise CommandExecutionError(f"Precheck failed for {key}")
             self._mark(state, key, "PRECHECK_COMPLETED")
+            if stage == "precheck":
+                return {
+                    "component": key,
+                    "upgradeId": uid,
+                    "targetVersion": plan["targetVersion"],
+                    "status": "PRECHECK_COMPLETED",
+                    "changed": changed,
+                }
             self._mark(state, key, "EXECUTE_SUBMITTING")
             executed = self.provider.execute_upgrade(
                 uid, spec.get("schedule_for_later", False), spec.get("scheduled_timestamp")
@@ -346,6 +436,14 @@ class VcfUpgradeOrchestrator:
             uid, lifecycle["upgrade_timeout_seconds"], lifecycle["poll_interval_seconds"]
         )
         self._mark(state, key, "UPGRADE_COMPLETED", upgradeStatus=monitored["upgradeStatus"])
+        if stage == "upgrade":
+            return {
+                "component": key,
+                "upgradeId": uid,
+                "targetVersion": plan["targetVersion"],
+                "status": "UPGRADE_COMPLETED",
+                "changed": changed,
+            }
         health = self._health(plan, ctype, options)
         self._mark(state, key, "COMPLETED", health=health)
         return {
@@ -424,7 +522,10 @@ class VcfUpgradeOrchestrator:
                 raise CommandExecutionError(
                     f"Unsupported upgrade options: {sorted(set(options) - valid)}"
                 )
-            if spec["type"] == "HOST" and not all(
+            if "host_image" in spec:
+                if spec["type"] != "HOST" or not options.get("cluster_id"):
+                    raise CommandExecutionError("Host image import requires HOST and cluster_id")
+            elif spec["type"] == "HOST" and not all(
                 options.get(k) for k in ("cluster_id", "personality_id")
             ):
                 raise CommandExecutionError("HOST requires cluster_id and personality_id")
@@ -433,18 +534,16 @@ class VcfUpgradeOrchestrator:
         expanded.sort(key=lambda spec: COMPONENT_ORDER.index(spec["type"]))
         return expanded
 
-    def _resolve_targets(self, expanded):
+    def _resolve_targets(self, expanded, started):
         """Fill in the target of specs that have none; return name -> reason for those to skip.
 
         A component with checkpointed progress keeps its recorded target, so a newer depot
         build never changes an upgrade already under way. Otherwise the newest bundle in the
-        depot is used. No bundle means a ``skip_inapplicable`` component is skipped (it is not
-        in this release, for example HCX) and any other component is an error.
+        depot is used. Components with ``skip_inapplicable`` and no depot bundle are skipped.
         """
         missing = [s for s in expanded if not s.get("target_version")]
         if not missing:
             return {}
-        started = self._load().get("components", {})
         skipped = {}
         for spec in missing:
             target = started.get(spec["name"], {}).get("targetVersion")
@@ -460,7 +559,7 @@ class VcfUpgradeOrchestrator:
                 raise CommandExecutionError(f"No target configured for {spec['name']}")
         return skipped
 
-    def _inapplicable(self, expanded):
+    def _inapplicable(self, expanded, started, bundles):
         """Map name -> reason for ``skip_inapplicable`` specs that need no upgrade.
 
         A component with checkpointed progress is never skipped here: it resumes, and a
@@ -469,7 +568,6 @@ class VcfUpgradeOrchestrator:
         wanted = [s for s in expanded if boolean(s.get("skip_inapplicable", False))]
         if not wanted:
             return {}
-        started = self._load().get("components", {})
         skipped = {}
         for spec in wanted:
             if started.get(spec["name"], {}).get("phase"):
@@ -480,6 +578,7 @@ class VcfUpgradeOrchestrator:
                 domain_id,
                 spec["target_version"],
                 (spec.get("options") or {}).get("cluster_id"),
+                bundle_id=bundles[spec["name"]]["id"],
             )
             if reason:
                 self.log.info("Skipping %s: %s", spec["name"], reason)
@@ -496,8 +595,13 @@ class VcfUpgradeOrchestrator:
         reset_checkpoint=False,
         create_only=False,
         sync_depot=False,
+        stage="all",
+        prepare_host_image=None,
     ):
+        if stage not in STAGES:
+            raise CommandExecutionError(f"Unsupported stage {stage!r}; use one of {STAGES}")
         dry_run, reset_checkpoint = boolean(dry_run), boolean(reset_checkpoint)
+        validating = dry_run or stage == "validate"
         life = {
             "depot_sync_timeout_seconds": 3600,
             "bundle_timeout_seconds": 14400,
@@ -516,18 +620,48 @@ class VcfUpgradeOrchestrator:
         expanded = self._expand(components, target_version, domain_id)
         if not expanded:
             return self.result(False, "All sequence components are disabled", sequence=[])
+        if stage == "image" and (
+            prepare_host_image is None or any("host_image" not in spec for spec in expanded)
+        ):
+            raise CommandExecutionError("The image stage requires host image configuration")
         if boolean(sync_depot) and not dry_run:
             # Refresh the catalog first so newly published bundles can be found below.
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
-        skipped = self._resolve_targets(expanded)
-        skipped.update(self._inapplicable([s for s in expanded if s["name"] not in skipped]))
+        started = self._load()["components"]
+        skipped = self._resolve_targets(expanded, started)
+        bundles = {}
         for spec in expanded:
-            spec["domain_id"] = spec["domain_id"] or self.provider.management_domain_id()
             if spec["name"] in skipped:
                 continue
             bundle = self.provider.find_bundle(spec["type"], spec["target_version"])
             if not bundle:
+                if boolean(spec.get("skip_inapplicable", False)) and not started.get(
+                    spec["name"], {}
+                ).get("phase"):
+                    skipped[spec["name"]] = (
+                        f"no upgrade bundle in the depot for target {spec['target_version']}"
+                    )
+                    self.log.info("Skipping %s: %s", spec["name"], skipped[spec["name"]])
+                    continue
                 raise CommandExecutionError(f"No bundle found for {spec['name']}")
+            bundles[spec["name"]] = bundle
+        candidates = [spec for spec in expanded if spec["name"] in bundles]
+        skipped.update(self._inapplicable(candidates, started, bundles))
+        marks = {n: {"component": n, "skipped": True, "reason": r} for n, r in skipped.items()}
+        runnable = [spec for spec in candidates if spec["name"] not in skipped]
+        if not runnable:
+            reasons = ", ".join(f"{name} ({reason})" for name, reason in skipped.items())
+            return self.result(
+                False, f"VCF upgrade skipped for {reasons}", sequence=list(marks.values())
+            )
+        for spec in expanded:
+            spec["domain_id"] = spec["domain_id"] or self.provider.management_domain_id()
+        for spec in runnable:
+            bundle = bundles[spec["name"]]
+            options = spec.get("options") or {}
+            if "host_image" in spec:
+                # Payload validation does not submit a request. The real ID comes from the checkpoint.
+                options = dict(options, personality_id="pending-image-import")
             self.provider.build_upgrade_payload(
                 spec["domain_id"],
                 bundle["id"],
@@ -536,17 +670,11 @@ class VcfUpgradeOrchestrator:
                 draft_mode=spec.get("draft_mode"),
                 schedule_for_later=spec.get("schedule_for_later", False),
                 scheduled_timestamp=spec.get("scheduled_timestamp"),
-                **(spec.get("options") or {}),
+                **options,
             )
         identity = {"endpoint": self.provider.client.base_url, "sequence": expanded}
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        marks = {n: {"component": n, "skipped": True, "reason": r} for n, r in skipped.items()}
-        runnable = [spec for spec in expanded if spec["name"] not in skipped]
-        if not runnable:
-            return self.result(
-                False, "VCF upgrade skipped: nothing to upgrade", sequence=list(marks.values())
-            )
-        if dry_run:
+        if validating:
             state = self._load()
             if state.get("components") and state.get("fingerprint") != fingerprint:
                 raise CommandExecutionError(
@@ -555,7 +683,13 @@ class VcfUpgradeOrchestrator:
             results = list(marks.values())
             for spec in runnable:
                 checkpoint = state.get("components", {}).get(spec["name"], {})
-                if checkpoint.get("phase") == "COMPLETED":
+                if stage == "image":
+                    results.append(
+                        self._host_image(
+                            spec, bundles[spec["name"]], state, prepare_host_image, dry_run=True
+                        )
+                    )
+                elif checkpoint.get("phase") == "COMPLETED":
                     self._health(checkpoint, spec["type"], spec.get("options") or {})
                     results.append({"component": spec["name"], "skipped": True})
                 else:
@@ -564,11 +698,24 @@ class VcfUpgradeOrchestrator:
                     )
                     results.append({"component": spec["name"], "dryRun": True, "bundle": bundle})
             changed = any(not result.get("skipped") for result in results)
-            return self.result(
-                changed,
-                "VCF upgrade sequence would run" if changed else "VCF upgrade already completed",
-                sequence=results,
+            if not dry_run:  # validate step: reports what would run, changes nothing
+                return self.result(
+                    False,
+                    "VCF upgrade validated: "
+                    + ("pending " if changed else "nothing to do for ")
+                    + ", ".join(spec["name"] for spec in runnable),
+                    sequence=results,
+                )
+            comment = (
+                "VCF upgrade sequence would run" if changed else "VCF upgrade already completed"
             )
+            if stage == "image":
+                comment = (
+                    "VCF host image would be created and imported"
+                    if changed
+                    else "VCF host image already imported"
+                )
+            return self.result(changed, comment, sequence=results)
         with self._lock():
             state = self._load()
             if state.get("components"):
@@ -582,18 +729,31 @@ class VcfUpgradeOrchestrator:
                     )
             state["fingerprint"] = fingerprint
             self._save(state)
-            results = list(marks.values()) + [
-                self._component(
-                    spec, spec["target_version"], spec["domain_id"], life, state, create_only
-                )
-                for spec in runnable
-            ]
-        return self.result(
-            any(r.get("changed") for r in results),
-            "VCF upgrade creation ensured" if create_only else "VCF upgrade sequence completed",
-            sequence=results,
-            checkpointFile=self.checkpoint_file,
+            results = list(marks.values())
+            for spec in runnable:
+                if stage == "image":
+                    results.append(
+                        self._host_image(spec, bundles[spec["name"]], state, prepare_host_image)
+                    )
+                else:
+                    results.append(
+                        self._component(
+                            spec,
+                            spec["target_version"],
+                            spec["domain_id"],
+                            life,
+                            state,
+                            create_only,
+                            stage,
+                        )
+                    )
+        changed = any(r.get("changed") for r in results)
+        comment = (
+            "VCF upgrade creation ensured" if create_only else "VCF upgrade sequence completed"
         )
+        if stage == "image":
+            comment = "VCF host image imported" if changed else "VCF host image already imported"
+        return self.result(changed, comment, sequence=results, checkpointFile=self.checkpoint_file)
 
     def full_upgrade(
         self,

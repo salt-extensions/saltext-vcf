@@ -3,7 +3,7 @@
 
 {#- Group the requested components by type. Without an explicit `sequence`, the single
     `component_type` request is used. A component with no entry is skipped by its SLS. -#}
-{% set items = cfg.sequence if cfg.sequence is not none else [{'type': cfg.component_type, 'options': cfg.options}] %}
+{% set items = cfg.sequence if cfg.sequence is not none else [{'type': cfg.component_type, 'options': cfg.options, 'clusters': cfg.get('clusters'), 'esx_version': cfg.get('esx_version')}] %}
 {% set by_type = {} %}
 {% for raw in items %}
 {%   set entry = {'type': raw} if raw is string else raw %}

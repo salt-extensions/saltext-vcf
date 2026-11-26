@@ -95,10 +95,9 @@ saltext.vcf:
             personality_id: REPLACE_IMPORTED_PERSONALITY_UUID
 ```
 
-The NSX defaults perform an MP-only upgrade, following the supplied capture;
-this does not establish that the NSX datapath has been upgraded. HOST requires
-an already imported, compatible personality. Personality import remains a
-separate prerequisite. For `ReducedDowntimeMigration`, vCenter temporary networking is `AUTOMATIC` (DHCP, the default) or `STATIC`; `STATIC` requires `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway` in `options`.
+The NSX defaults perform an MP-only upgrade, following the supplied capture.
+When invoking `sequence_completed` directly, HOST requires an already imported,
+compatible personality. For `ReducedDowntimeMigration`, vCenter temporary networking is `AUTOMATIC` (DHCP, the default) or `STATIC`; `STATIC` requires `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway` in `options`.
 Component options are passed in the `options` dictionary, not as connection
 keywords.
 
@@ -109,9 +108,14 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-each with its own checkpoint. A component that is not configured, absent from the domain or
-already at the target is skipped, so a rerun resumes where the last run stopped; see the
-formula's README. `schedule_for_later` requires a timestamp;
+each with its own checkpoint. The SLS skips unconfigured components, components without
+a matching upgrade bundle, components absent from the domain and components already at
+the target. A rerun resumes where the last run stopped. The
+HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
+specifies `esx_version`. It imports the image before creating the upgrade draft. See the
+[formula configuration](../../vcf-infra/vcf-upgrade/README.md#esxi-image-configuration).
+
+`schedule_for_later` requires a timestamp;
 monitoring remains bounded by `upgrade_timeout_seconds`, so a distant schedule
 can time out locally without cancelling the remote upgrade.
 

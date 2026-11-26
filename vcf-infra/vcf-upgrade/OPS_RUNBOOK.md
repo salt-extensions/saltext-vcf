@@ -62,8 +62,8 @@ salt-call --local sys.list_state_modules | grep vcf_upgrade     # confirms the e
 
 ## 4. Copy the formula onto Ops
 
-The formula is the `vcf-infra/vcf-upgrade/` folder: `vcf-upgrade.sls`, `map.jinja`,
-`defaults.yaml`. The SLS imports `vcf-upgrade/map.jinja`, so the folder name matters.
+The formula is the `vcf-infra/vcf-upgrade/` folder, including the component SLS files
+and their shared templates. The folder name matters for the imports.
 
 ```bash
 scp -r vcf-infra/vcf-upgrade root@<ops>:/tmp/
@@ -73,7 +73,7 @@ On Ops:
 
 ```bash
 mkdir -p /srv/salt/vcf-upgrade
-cp /tmp/vcf-upgrade/vcf-upgrade.sls /tmp/vcf-upgrade/map.jinja /tmp/vcf-upgrade/defaults.yaml /srv/salt/vcf-upgrade/
+cp /tmp/vcf-upgrade/* /srv/salt/vcf-upgrade/
 chmod 755 /srv/salt /srv/salt/vcf-upgrade
 chmod 644 /srv/salt/vcf-upgrade/*
 sed -i 's/^domain_id:.*/domain_id: null/' /srv/salt/vcf-upgrade/defaults.yaml
@@ -148,7 +148,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
 | `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; `isEdgeOnlyUpgrade` is not used, VCF 9.0+ rejects it); **must run after the ESX host (`HOST`) upgrade**. |
 | `VCENTER` | `"options": {"vcenter_upgrade_mechanism": "InPlace"}` (or `ReducedDowntimeMigration`). Temporary networking is `"vcenter_network_mode": "AUTOMATIC"` (DHCP, default) or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. |
-| `HOST` | needs a `sequence` entry with `clusters` (section below): SDDC Manager `cluster_id` and `personality_id`. |
+| `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or list the SDDC Manager `cluster_id` values to upgrade. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 
 ### Several components in one command
 
@@ -169,7 +169,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
         {"type": "VCENTER",       "target_build": "<release>-<build>",
          "options": {"vcenter_upgrade_mechanism": "InPlace"}},
         {"type": "HOST",          "target_build": "<release>-<build>",
-         "clusters": [{"name": "<cluster>", "cluster_id": "<SDDC Manager cluster UUID>", "personality_id": "<personality UUID>"}]},
+         "clusters": [{"cluster_id": "<SDDC Manager cluster UUID>"}]},
         {"type": "NSX_EDGE",      "target_build": "<release>-<build>"}
       ]
     }
@@ -182,9 +182,8 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
   `UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE`. Use the same NSX `target_build` as `NSX_T_MANAGER`. When run
   on its own, check that `GET /v1/upgradables/domains/<domain-id>` shows `NSX_T_DATAPLANE` as
   `AVAILABLE` first.
-- The whole sequence is validated, including a bundle lookup for every entry, before anything is submitted.
 - `cluster_id` is the SDDC Manager cluster ID from `GET /v1/clusters`, not the vCenter `domain-c9` ID.
-  `personality_id` must be an already imported personality for the target ESXi build.
+  The host image step resolves the vCenter inventory IDs, imports the image, and saves its personality ID for the draft.
 - Each component runs its prechecks first. A failed precheck stops the run, and force or
   bypass options are not supported.
 
@@ -226,13 +225,12 @@ below follow the usual RaaS layout and can differ between versions.
 
 ### 10.1 Put the formula in the RaaS file server
 
-In the RaaS UI open the file server for the `base` environment and create the same layout as in section 4,
-with the same relative paths and file contents:
+In the RaaS UI open the file server for the `base` environment and upload the contents of
+`vcf-infra/vcf-upgrade/` using the same relative paths. The installed wheel provides the
+host image workflow.
 
 ```
-vcf-upgrade/vcf-upgrade.sls
-vcf-upgrade/map.jinja
-vcf-upgrade/defaults.yaml        # keep domain_id: null
+vcf-upgrade/                   # component SLS files, shared templates and defaults
 ```
 
 The SLS imports `vcf-upgrade/map.jinja`, so the folder name must match. Update these files in RaaS
@@ -310,11 +308,11 @@ the Ops minion, and pass only `vcf_upgrade` (depot, targets, sequence) in the jo
 | `No matching sls found` | folder missing, wrong name, or not readable by the `salt` user | section 4 |
 | `ID ... multiple state declarations of the same type` | an old formula with several steps under one ID | use the current formula |
 | `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | `domain_id: null` |
-| `No bundle found for <component>` | build not in the catalog, or wrong release-build pair | section 6, sync the depot |
+| `no upgrade bundle in the depot for target <build>` | the SLS skipped a component without a matching bundle | section 6 lists how to check the depot |
 | `Checkpoint belongs to a different endpoint, target or sequence` | old checkpoint for another request | section 8 |
 | `submission outcome is unknown` | create call may have reached SDDC Manager | section 8 |
 | `HTTP 400 (UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE ...)` | bundle not applicable to the domain, for example NSX 9.2.0 while SDDC Manager is on 9.1.x | choose a bundle that matches the current release, or upgrade SDDC Manager first |
-| `HOST requires cluster_id and personality_id` | incomplete HOST entry | section 7 |
+| `Expected one vCenter depot base image for HOST bundle ESXi version …` | missing or ambiguous vLCM depot match | Confirm the image is available in vCenter, or set a matching `esx_version` explicitly |
 | `depot sync failed: ... compatibility data download failed` | SDDC Manager cannot reach the depot | fix its outbound access, or `depot.sync: false` |
 | `Unsupported options: ['__pub_fun', ...]` | an old wheel | install the current wheel |
 | `salt-pip` errors about `timelib` or `failed to map segment` | missing `--no-deps`, or `/tmp` is noexec | section 3 |

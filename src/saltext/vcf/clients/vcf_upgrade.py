@@ -79,6 +79,17 @@ def _bundle_types(bundle):
     return types | {bundle.get("bundleType")}
 
 
+def _upgrade_bundle_includes(bundle, component_type):
+    if component_type == "HCX":
+        # The depot may publish HCX installation and upgrade packages for the same build.
+        return any(
+            (component.get("type") or component.get("softwareType")) == "HCX"
+            and component.get("imageType") == "PATCH"
+            for component in bundle.get("components", [])
+        )
+    return component_type in _bundle_types(bundle)
+
+
 def _id(value, name):
     if not value or not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(value)):
         raise CommandExecutionError(f"A valid {name} is required")
@@ -147,7 +158,7 @@ class VcfUpgradeProvider:
         bundles = self.client.elements("/v1/bundles")
         matches = {}
         for b in bundles:
-            if component_type not in _bundle_types(b):
+            if not _upgrade_bundle_includes(b, component_type):
                 continue
             if not _version_match(release_version, b.get("version")):
                 continue
@@ -200,22 +211,11 @@ class VcfUpgradeProvider:
         bundles = self.client.elements("/v1/bundles")
         matches = []
         for b in bundles:
-            if component_type not in _bundle_types(b):
+            if not _upgrade_bundle_includes(b, component_type):
                 continue
             if not _version_match(target_version, b.get("version")):
                 continue
             matches.append(b)
-        if component_type == "HCX":
-            # Each HCX release is listed as an INSTALL and a PATCH (upgrade) bundle with the
-            # same version; only the PATCH one can be used to upgrade.
-            matches = [
-                b
-                for b in matches
-                if any(
-                    c.get("imageType") == "PATCH" and c.get("type") == "HCX"
-                    for c in b.get("components", [])
-                )
-            ]
         versions = {b.get("version") for b in matches}
         if len(versions) > 1:
             raise CommandExecutionError(
@@ -237,7 +237,7 @@ class VcfUpgradeProvider:
         component_type = _api_component(component_type)
         best, best_key = None, None
         for b in self.client.elements("/v1/bundles"):
-            if component_type not in _bundle_types(b):
+            if not _upgrade_bundle_includes(b, component_type):
                 continue
             try:
                 parts, build = _version(b.get("version"))
@@ -323,11 +323,13 @@ class VcfUpgradeProvider:
             "releasedDate": b.get("releasedDate"),
         }
 
-    def inapplicable_reason(self, component_type, domain_id, target_version, cluster_id=None):
+    def inapplicable_reason(
+        self, component_type, domain_id, target_version, cluster_id=None, *, bundle_id=None
+    ):
         """Return why a component needs no upgrade, or ``None`` when it should run.
 
         A component is skipped when it is not part of the domain (no NSX, no vCenter, unknown
-        cluster, no HCX bundle) or when its inventory already reports the bundle's target version.
+        cluster) or when its inventory already reports the bundle's target version.
         """
         ctype = _component(component_type)
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
@@ -346,15 +348,16 @@ class VcfUpgradeProvider:
                 raise
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 return f"cluster {cluster_id} is not in the domain"
-        bundle = self.find_bundle(ctype, target_version)
-        if not bundle:
-            # HCX has no inventory endpoint: no bundle for the target means it is not deployed.
-            return "no HCX bundle for the target; HCX is not deployed" if ctype == "HCX" else None
         if ctype in {"HCX", "NSX_EDGE"}:
             return None  # no inventory version to compare
+        if not bundle_id:
+            bundle = self.find_bundle(ctype, target_version)
+            if not bundle:
+                return None
+            bundle_id = bundle["id"]
         try:
             health = self.validate_post_upgrade(
-                domain_id, ctype, target_version, bundle_id=bundle["id"], cluster_id=cluster_id
+                domain_id, ctype, target_version, bundle_id=bundle_id, cluster_id=cluster_id
             )
         except CommandExecutionError:
             return None
@@ -603,6 +606,28 @@ class VcfUpgradeProvider:
 
     def upgrade_status(self, upgrade_id):
         return self.client.get(f"/v1/upgrades/{_id(upgrade_id, 'upgrade_id')}")
+
+    def import_host_personality(self, image_name, vcenter_id, cluster_id):
+        """Import the cluster's committed vLCM image and return its personality ID."""
+        path = "/v1/personalities"
+        task = self.client.post(
+            path,
+            {
+                "name": image_name,
+                "uploadMode": "REFERRED",
+                "uploadSpecReferredMode": {"vCenterId": vcenter_id, "clusterId": cluster_id},
+            },
+        )
+        self.client.wait_task(_id(task.get("id"), "personality import task ID"), 900, 10)
+        personalities = self.client.elements(path, {"personalityName": image_name})
+        matches = [
+            row["personalityId"]
+            for row in personalities
+            if row.get("personalityName") == image_name and row.get("personalityId")
+        ]
+        if len(matches) != 1:
+            raise CommandExecutionError(f"Expected one imported personality named {image_name}")
+        return _id(matches[0], "personality_id")
 
     def _component_to_version(self, bundle_id, component_type):
         component_type = _api_component(component_type)

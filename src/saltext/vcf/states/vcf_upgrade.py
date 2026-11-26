@@ -23,7 +23,8 @@ def _call(name, function, **kwargs):
         if data.get("changed"):
             ret["changes"] = data.get("data", {})
             ret["result"] = None if dry_run else True
-    except Exception as exc:  # Salt states return execution failures to the state engine.
+    # Salt states return execution failures to the state engine.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         log.debug("VCF upgrade state failed (%s)", type(exc).__name__)
         ret["result"] = False
         ret["comment"] = str(exc)
@@ -54,7 +55,7 @@ def upgrade_monitored(name, upgrade_id, **kwargs):
     try:
         data = __salt__["vcf_upgrade.wait_for_upgrade"](upgrade_id=upgrade_id, **kwargs)
         ret["comment"] = data["comment"]
-    except Exception as exc:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         ret.update(result=False, comment=str(exc))
     return ret
 
@@ -67,3 +68,33 @@ def upgraded(name, **kwargs):
 def sequence_completed(name, **kwargs):
     """Run/resume an explicit component sequence."""
     return _call(name, "vcf_upgrade.run_sequence", **kwargs)
+
+
+def host_image_imported(name, **kwargs):
+    """Create the vCenter image and checkpoint the imported personality ID."""
+    return _call(name, "vcf_upgrade.run", stage="image", **kwargs)
+
+
+def host_clusters_upgraded(name, **kwargs):
+    """Upgrade the clusters discovered in the selected domain."""
+    return _call(name, "vcf_upgrade.run_host_clusters", **kwargs)
+
+
+def component_validated(name, **kwargs):
+    """Validate one component (target, bundle, applicability) without changing anything."""
+    return _call(name, "vcf_upgrade.run", stage="validate", **kwargs)
+
+
+def component_prechecked(name, **kwargs):
+    """Download the bundle and run the prechecks; never starts the upgrade."""
+    return _call(name, "vcf_upgrade.run", stage="precheck", **kwargs)
+
+
+def component_upgraded(name, **kwargs):
+    """Execute the upgrade (prechecks must have passed) and wait for it to finish."""
+    return _call(name, "vcf_upgrade.run", stage="upgrade", **kwargs)
+
+
+def component_reported(name, **kwargs):
+    """Verify the component reached the target in the inventory."""
+    return _call(name, "vcf_upgrade.run", stage="report", **kwargs)
