@@ -328,11 +328,13 @@ class VcfUpgradeProvider:
     ):
         """Return why a component needs no upgrade, or ``None`` when it should run.
 
-        A component is skipped when it is not part of the domain (no NSX, no vCenter, unknown
-        cluster) or when its inventory already reports the bundle's target version.
+        A component is skipped when it is not part of the domain (no HCX, NSX, or vCenter,
+        or an unknown cluster) or its inventory already reports the bundle's target version.
         """
         ctype = _component(component_type)
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        if ctype == "HCX":
+            return None if domain.get("hcxManagers") else "HCX is not deployed in the domain"
         if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
             "id"
         ):
@@ -348,7 +350,7 @@ class VcfUpgradeProvider:
                 raise
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 return f"cluster {cluster_id} is not in the domain"
-        if ctype in {"HCX", "NSX_EDGE"}:
+        if ctype == "NSX_EDGE":
             return None  # no inventory version to compare
         if not bundle_id:
             bundle = self.find_bundle(ctype, target_version)
@@ -690,6 +692,11 @@ class VcfUpgradeProvider:
         resources = q.get("resources") or []
         if not query_id or not resources:
             raise CommandExecutionError("Check-set query did not resolve target state")
+        if component_type == "SDDC_MANAGER":
+            # The query can also return the domain's compatibility check.
+            resources = [r for r in resources if r.get("resourceType") == component_type]
+            if not resources:
+                raise CommandExecutionError("Check-set query returned no SDDC Manager resource")
         trigger_resources = []
         for resource in resources:
             checks = [
@@ -704,12 +711,18 @@ class VcfUpgradeProvider:
                 for k in ("resourceName", "resourceId", "resourceType", "domain")
                 if k in resource
             }
-            # SDDC Manager may list no selectable check sets and still run the component's
-            # checks; the UI triggers the run without a checkSets selection in that case.
             if checks:
                 selected["checkSets"] = checks
+            elif component_type == "SDDC_MANAGER":
+                # Match the UI selection when the appliance has no check-set IDs.
+                selected["checkSets"] = [{}]
             trigger_resources.append(selected)
-        metadata = {"targetVersion": to_version}
+        target_release = to_version
+        if component_type == "SDDC_MANAGER":
+            # LCM looks up the VCF release in the manifest using this field.
+            release_parts, _ = _version(to_version)
+            target_release = ".".join(map(str, release_parts))
+        metadata = {"targetVersion": target_release}
         payload = {"queryId": query_id, "resources": trigger_resources, "metadata": metadata}
         # SDDC Manager upgrades cannot be drafted, so their precheck runs before any
         # upgrade exists and there is no upgradeId to attach.

@@ -19,6 +19,8 @@ from datetime import timezone
 from pathlib import Path
 from uuid import uuid4
 
+from saltext.vcf.clients.vcf_upgrade import FAIL_UPGRADE
+from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
@@ -43,6 +45,7 @@ PRECHECKED = {
     "UPGRADE_COMPLETED",
     "COMPLETED",
 }
+PRECHECK_TERMINAL = SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED", "TIMED_OUT"}
 
 # SDDC Manager services can restart right after an upgrade; retry read-only validation.
 HEALTH_RETRY_ATTEMPTS = 5
@@ -265,6 +268,45 @@ class VcfUpgradeOrchestrator:
         self._mark(state, key, "PRECHECK_COMPLETED")
         return started
 
+    def _precheck_draft(self, state, key, plan, ctype, lifecycle):
+        checkpoint = state["components"][key]
+        check_set_id = checkpoint.get("checkSetId")
+        wait_args = (lifecycle["precheck_timeout_seconds"], lifecycle["poll_interval_seconds"])
+        result = None
+        if check_set_id:
+            result = self.provider.wait_precheck(check_set_id, *wait_args, False)
+            if (
+                checkpoint["phase"] == "PRECHECK_RUNNING"
+                and result.get("failed")
+                and result.get("status") in PRECHECK_TERMINAL
+            ):
+                # Older checkpoints kept the failed run ID. Retry on the same draft.
+                result = None
+
+        started = result is None
+        if result is None:
+            self._mark(state, key, "PRECHECK_SUBMITTING", checkSetId=None)
+            precheck = self.provider.start_precheck(
+                checkpoint["upgradeId"], plan["domainId"], plan["bundleId"], ctype
+            )
+            check_set_id = precheck["checkSetId"]
+            self._mark(state, key, "PRECHECK_RUNNING", checkSetId=check_set_id)
+            result = self.provider.wait_precheck(check_set_id, *wait_args, False)
+
+        if result.get("failed"):
+            # Partial failures can arrive while the check set is still running.
+            if result.get("status") in PRECHECK_TERMINAL:
+                self._mark(state, key, "PRECHECK_FAILED", checkSetId=None)
+            names = dict.fromkeys(
+                issue["validationName"]
+                for issue in result.get("issues") or []
+                if issue.get("validationName")
+            )
+            detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
+            raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
+        self._mark(state, key, "PRECHECK_COMPLETED")
+        return started
+
     def _reported(self, spec, state):
         """Verify a finished upgrade against the inventory (the ``report`` step)."""
         ctype, key = spec["type"], spec["name"]
@@ -397,22 +439,7 @@ class VcfUpgradeOrchestrator:
             self.provider.wait_draft(
                 uid, lifecycle["precheck_timeout_seconds"], lifecycle["poll_interval_seconds"]
             )
-            if not cp.get("checkSetId"):
-                self._mark(state, key, "PRECHECK_SUBMITTING")
-                precheck = self.provider.start_precheck(
-                    uid, plan["domainId"], plan["bundleId"], ctype
-                )
-                self._mark(state, key, "PRECHECK_RUNNING", checkSetId=precheck["checkSetId"])
-                changed = True
-            result = self.provider.wait_precheck(
-                cp["checkSetId"],
-                lifecycle["precheck_timeout_seconds"],
-                lifecycle["poll_interval_seconds"],
-                True,
-            )
-            if result.get("failed"):
-                raise CommandExecutionError(f"Precheck failed for {key}")
-            self._mark(state, key, "PRECHECK_COMPLETED")
+            changed = self._precheck_draft(state, key, plan, ctype, lifecycle) or changed
             if stage == "precheck":
                 return {
                     "component": key,
@@ -562,15 +589,21 @@ class VcfUpgradeOrchestrator:
     def _inapplicable(self, expanded, started, bundles):
         """Map name -> reason for ``skip_inapplicable`` specs that need no upgrade.
 
-        A component with checkpointed progress is never skipped here: it resumes, and a
-        completed one is verified by ``_component``.
+        Checkpointed components normally resume. A previous HCX create attempt without an
+        upgrade ID can be skipped if inventory confirms HCX is absent. Keep its checkpoint
+        so that an uncertain submission still requires reconciliation if HCX later appears.
         """
         wanted = [s for s in expanded if boolean(s.get("skip_inapplicable", False))]
         if not wanted:
             return {}
         skipped = {}
         for spec in wanted:
-            if started.get(spec["name"], {}).get("phase"):
+            checkpoint = started.get(spec["name"], {})
+            phase = checkpoint.get("phase")
+            check_hcx_presence = (
+                spec["type"] == "HCX" and phase == "CREATING" and not checkpoint.get("upgradeId")
+            )
+            if phase and not check_hcx_presence:
                 continue
             domain_id = spec["domain_id"] or self.provider.management_domain_id()
             reason = self.provider.inapplicable_reason(
@@ -655,7 +688,12 @@ class VcfUpgradeOrchestrator:
                 False, f"VCF upgrade skipped for {reasons}", sequence=list(marks.values())
             )
         for spec in expanded:
-            spec["domain_id"] = spec["domain_id"] or self.provider.management_domain_id()
+            checkpoint_domain = (
+                started.get(spec["name"], {}).get("domainId") if stage == "report" else None
+            )
+            spec["domain_id"] = (
+                spec["domain_id"] or checkpoint_domain or self.provider.management_domain_id()
+            )
         for spec in runnable:
             bundle = bundles[spec["name"]]
             options = spec.get("options") or {}

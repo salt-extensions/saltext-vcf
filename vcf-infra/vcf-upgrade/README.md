@@ -82,8 +82,8 @@ when `checkpoint_file` is set. Per component, the run:
 
 - skips a component that has no `sequence` entry ("not configured");
 - skips a component with no matching upgrade bundle in the depot
-- skips a component that is absent from the domain: no NSX (`NSX_T_MANAGER`, `NSX_EDGE`), no
-  vCenter, or an unknown cluster (`HOST`);
+- skips a component that is absent from the domain, including HCX, NSX (`NSX_T_MANAGER`,
+  `NSX_EDGE`), vCenter, or an unknown cluster (`HOST`);
 - skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
   `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed. `HCX`
   and `NSX_EDGE` have no inventory version, so a rerun relies on the checkpoint;

@@ -408,6 +408,20 @@ def test_precheck_selects_checks_and_component_specific_context(provider, compon
         assert payload["contextVariables"] == {"upgradeId": "upgrade-1"}
 
 
+def test_sddc_manager_precheck_rejects_domain_only_response(provider):
+    provider.client.get.return_value = bundle()
+    provider.client.elements.return_value = [{"domain": {"id": "domain-1"}, "fqdn": "sddc.test"}]
+    provider.client.post.return_value = {
+        "queryId": "query-1",
+        "resources": [{"resourceId": "domain-1", "resourceType": "DOMAIN"}],
+    }
+
+    with pytest.raises(ERROR, match="no SDDC Manager resource"):
+        provider.start_precheck(None, "domain-1", "bundle-1", "SDDC_MANAGER")
+    provider.client.post.assert_called_once()
+    assert provider.client.post.call_args.args[0] == "/v1/system/check-sets/queries"
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -624,6 +638,38 @@ def test_skip_inapplicable_skips_absent_or_current_component(workflow):
     assert result["data"]["sequence"][0]["skipped"] is True
     obj.create_upgrade.assert_not_called()
     obj.find_bundle.assert_called_once_with("NSX_EDGE", "9.1.0-123")
+
+
+@pytest.mark.parametrize("previous_create_attempt", [False, True])
+def test_absent_hcx_skips_every_stage_without_submitting(workflow, previous_create_attempt):
+    orch, obj = workflow
+    spec = {"type": "HCX", "skip_inapplicable": True}
+    if previous_create_attempt:
+        obj.client.get.return_value = {"hcxManagers": [{"id": "hcx-1"}]}
+        obj.create_upgrade.side_effect = transport.SddcHttpError(
+            "POST", "/v1/upgrades", 400, "UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE"
+        )
+        with pytest.raises(ERROR, match="UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE"):
+            orch.sequence([spec], "9.1.0-123", stage="precheck")
+        obj.create_upgrade.reset_mock()
+
+    checkpoint = orch._load()
+    obj.client.get.return_value = {"hcxManagers": []}
+    for stage in ("validate", "precheck", "upgrade", "report"):
+        result = orch.sequence([spec], "9.1.0-123", stage=stage)
+        assert result["changed"] is False
+        assert (
+            result["comment"] == "VCF upgrade skipped for HCX (HCX is not deployed in the domain)"
+        )
+
+    assert orch._load() == checkpoint
+    obj.create_upgrade.assert_not_called()
+    obj.start_precheck.assert_not_called()
+    if previous_create_attempt:
+        obj.client.get.return_value = {"hcxManagers": [{"id": "hcx-1"}]}
+        with pytest.raises(ERROR, match="submission outcome is unknown"):
+            orch.sequence([spec], "9.1.0-123", stage="precheck")
+        obj.create_upgrade.assert_not_called()
 
 
 def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(workflow):
@@ -1004,6 +1050,35 @@ def test_draft_component_runs_as_separate_steps(workflow):
     assert _stage(orch, "VCENTER", "report")["changed"] is False
 
 
+def test_vcenter_report_reuses_checkpoint_domain_when_discovery_is_unreachable(workflow):
+    orch, obj = workflow
+    assert (
+        _stage(orch, "VCENTER", "upgrade")["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    )
+    obj.management_domain_id.reset_mock()
+    obj.management_domain_id.side_effect = orchestration.SddcConnectionError(
+        "SDDC Manager API GET /v1/domains connection failed"
+    )
+
+    with pytest.raises(
+        ERROR, match="Checkpoint belongs to a different endpoint, target or sequence"
+    ):
+        orch.sequence(["VCENTER"], "9.1.0-123", domain_id="another-domain", stage="report")
+
+    result = _stage(orch, "VCENTER", "report")
+    assert result["data"]["sequence"][0]["status"] == "COMPLETED"
+    obj.management_domain_id.assert_not_called()
+    obj.validate_post_upgrade.assert_called_once_with(
+        "domain-1",
+        "VCENTER",
+        "9.1.0-123",
+        bundle_id="bundle-1",
+        cluster_id=None,
+        check_version=True,
+    )
+    obj.create_upgrade.assert_called_once()
+
+
 def test_sddc_manager_precheck_step_never_creates_the_upgrade(workflow):
     orch, obj = workflow
     pre = _stage(orch, "SDDC_MANAGER", "precheck")
@@ -1045,7 +1120,8 @@ def test_inapplicable_reason_covers_absent_and_current(provider):
     with_domain()
     assert "NSX" in provider.inapplicable_reason("NSX_EDGE", "d", "9.1.0-123")
     assert "vCenter" in provider.inapplicable_reason("VCENTER", "d", "9.1.0-123")
-    with_domain(vcenters=[{"id": "vc"}])
+    assert "HCX is not deployed" in provider.inapplicable_reason("HCX", "d", "9.1.0-123")
+    with_domain(vcenters=[{"id": "vc"}], hcxManagers=[{"id": "hcx-1"}])
     assert provider.inapplicable_reason("VCENTER", "d", "9.1.0-123") is None
     provider.validate_post_upgrade.return_value = {"healthy": True, "expectedVersion": "9.1.0"}
     assert "already at 9.1.0" in provider.inapplicable_reason("VCENTER", "d", "9.1.0-123")
@@ -1095,6 +1171,56 @@ def test_failed_precheck_never_executes_or_recreates(workflow):
     obj.execute_upgrade.assert_not_called()
     obj.create_upgrade.assert_called_once()
     obj.start_precheck.assert_called_once()
+
+
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_failed_draft_precheck_rerun_starts_fresh_on_same_upgrade(workflow, legacy_checkpoint):
+    orch, obj = workflow
+    obj.create_upgrade.return_value["draftModeUsed"] = True
+    failure = {
+        "status": "COMPLETED_WITH_SUCCESS",
+        "failed": True,
+        "issues": [{"validationName": "NSX-T Backup Configuration"}] * 2,
+    }
+    obj.start_precheck.side_effect = [{"checkSetId": "run-1"}, {"checkSetId": "run-2"}]
+    obj.wait_precheck.side_effect = (
+        [ERROR("VCF precheck run-1 failed")] if legacy_checkpoint else [failure]
+    )
+    with pytest.raises(ERROR, match="VCF precheck run-1 failed") as error:
+        _stage(orch, "NSX_T_MANAGER", "precheck")
+    checkpoint = orch._load()["components"]["NSX_T_MANAGER"]
+    assert checkpoint["phase"] == ("PRECHECK_RUNNING" if legacy_checkpoint else "PRECHECK_FAILED")
+    assert checkpoint["checkSetId"] == ("run-1" if legacy_checkpoint else None)
+    if not legacy_checkpoint:
+        assert str(error.value).endswith(": NSX-T Backup Configuration")
+
+    success = {"status": "COMPLETED_WITH_SUCCESS", "failed": False}
+    obj.wait_precheck.reset_mock()
+    obj.wait_precheck.side_effect = [failure, success] if legacy_checkpoint else [success]
+    result = _stage(orch, "NSX_T_MANAGER", "precheck")
+    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
+    assert [call.args[0] for call in obj.wait_precheck.call_args_list] == (
+        ["run-1", "run-2"] if legacy_checkpoint else ["run-2"]
+    )
+    assert obj.start_precheck.call_count == 2
+    assert obj.start_precheck.call_args.args[0] == "upgrade-1"
+    obj.create_upgrade.assert_called_once()
+    obj.execute_upgrade.assert_not_called()
+
+
+def test_partial_draft_precheck_failure_keeps_running_check_set(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.return_value["draftModeUsed"] = True
+    obj.wait_precheck.return_value = {"status": "IN_PROGRESS", "failed": True}
+    for _ in range(2):
+        with pytest.raises(ERROR, match="VCF precheck run-1 failed"):
+            _stage(orch, "NSX_T_MANAGER", "precheck")
+
+    checkpoint = orch._load()["components"]["NSX_T_MANAGER"]
+    assert checkpoint["checkSetId"] == "run-1"
+    assert checkpoint["phase"] == "PRECHECK_RUNNING"
+    obj.start_precheck.assert_called_once()
+    obj.execute_upgrade.assert_not_called()
 
 
 def test_all_sequence_specs_validated_before_creation(workflow):
@@ -1196,7 +1322,10 @@ class SimulatedSddc:
                 )
             if path.startswith("/v1/bundles/"):
                 ctype = path.rsplit("/", 1)[-1]
-                return response(data=bundle(component=ctype, bid=ctype))
+                detail = bundle(component=ctype, bid=ctype)
+                if ctype == "SDDC_MANAGER":
+                    detail["components"][0]["toVersion"] = "9.1.0.0.456"
+                return response(data=detail)
             if path == "/v1/clusters/cluster-1":
                 return response(
                     data={
@@ -1240,6 +1369,33 @@ class SimulatedSddc:
                     202, {"id": uid, "resources": [{"type": "UPGRADE_ID", "resourceId": uid}]}
                 )
             if path == "/v1/system/check-sets/queries":
+                resource = body["domains"][0]["resources"][0]
+                if resource["resourceType"] == "SDDC_MANAGER":
+                    assert resource["resourceTargetVersion"] == "9.1.0.0.456"
+                    return response(
+                        data={
+                            "queryId": "query-1",
+                            "resources": [
+                                {
+                                    "resourceId": "domain-1",
+                                    "resourceName": "mgmt",
+                                    "resourceType": "DOMAIN",
+                                    "checkSets": [{"checkSetId": "compatibility"}],
+                                },
+                                {
+                                    "resourceId": resource["resourceId"],
+                                    "resourceType": "SDDC_MANAGER",
+                                    "resourceName": "sddc.example.test",
+                                    "domain": {
+                                        "domainId": "domain-1",
+                                        "domainName": "mgmt",
+                                        "domainType": "MANAGEMENT",
+                                    },
+                                    "checkSets": [],
+                                },
+                            ],
+                        }
+                    )
                 return response(
                     data={
                         "queryId": "query-1",
@@ -1254,11 +1410,26 @@ class SimulatedSddc:
                     }
                 )
             if path == "/v1/system/check-sets":
-                assert body["resources"][0]["checkSets"] == [{"checkSetId": "selected-1"}]
                 # SDDC Manager prechecks run before any upgrade exists.
                 uid = body.get("contextVariables", body["metadata"]).get("upgradeId")
                 if uid:
+                    assert body["resources"][0]["checkSets"] == [{"checkSetId": "selected-1"}]
                     self.prechecked.add(uid)
+                else:
+                    assert body["metadata"] == {"targetVersion": "9.1.0.0"}
+                    assert body["resources"] == [
+                        {
+                            "resourceId": "sddc.example.test",
+                            "resourceType": "SDDC_MANAGER",
+                            "resourceName": "sddc.example.test",
+                            "domain": {
+                                "domainId": "domain-1",
+                                "domainName": "mgmt",
+                                "domainType": "MANAGEMENT",
+                            },
+                            "checkSets": [{}],
+                        }
+                    ]
                 return response(202, {"id": "run-1"})
         if method == "PATCH" and path.startswith("/v1/upgrades/"):
             uid = path.rsplit("/", 1)[-1]
