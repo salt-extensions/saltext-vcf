@@ -11,8 +11,10 @@ import inspect
 import json
 import logging
 import os
+import re
 import tempfile
 import time
+from contextlib import ExitStack
 from contextlib import contextmanager
 from datetime import datetime
 from datetime import timezone
@@ -53,22 +55,35 @@ HEALTH_RETRY_DELAY_SECONDS = 60
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 
 
+def checkpoint_part(value):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._") or "unknown"
+
+
 class VcfUpgradeOrchestrator:
     def __init__(
-        self, provider, logger=None, checkpoint_file="/var/cache/salt/minion/vcf-upgrade.json"
+        self,
+        provider,
+        logger=None,
+        checkpoint_file="/var/cache/salt/minion/vcf-upgrade.json",
+        *,
+        checkpoint_prefix=None,
     ):
         self.provider = provider
         self.log = logger or logging.getLogger(__name__)
-        self.checkpoint_file = str(checkpoint_file)
+        self.checkpoint_file = None if checkpoint_prefix else str(checkpoint_file)
+        self._checkpoint_prefix = checkpoint_prefix
 
     @staticmethod
     def result(_changed, comment, **data):
         data.pop("changed", None)
         return {"changed": bool(_changed), "comment": comment, "data": data}
 
-    def _load(self):
+    def _load(self, checkpoint_file=None):
+        path = checkpoint_file or self.checkpoint_file
+        if path is None:
+            return {"components": {}}
         try:
-            with open(self.checkpoint_file, encoding="utf-8") as stream:
+            with open(path, encoding="utf-8") as stream:
                 state = json.load(stream)
         except FileNotFoundError:
             return {"components": {}}
@@ -76,13 +91,38 @@ class VcfUpgradeOrchestrator:
             raise CommandExecutionError(
                 "Cannot read checkpoint; reconcile it before retrying"
             ) from exc
-        if not isinstance(state, dict) or not isinstance(state.get("components"), dict):
+        if (
+            not isinstance(state, dict)
+            or not isinstance(state.get("components"), dict)
+            or not isinstance(state.get("targets", {}), dict)
+        ):
             raise CommandExecutionError("Invalid checkpoint; reconcile it before retrying")
         return state
 
+    def _target_checkpoint(self, targets):
+        builds = "+".join(
+            sorted({checkpoint_part(target) for target in targets.values() if target})
+        )
+        return f"{self._checkpoint_prefix}{builds}.json"
+
+    def _existing_auto_checkpoint(self):
+        """Find the existing automatically selected target for this checkpoint prefix."""
+        prefix = Path(self._checkpoint_prefix)
+        matches = []
+        for path in prefix.parent.glob(f"{prefix.name}[0-9]*.json"):
+            state = self._load(path)
+            targets = state.get("targets")
+            if state["components"] and targets and path == Path(self._target_checkpoint(targets)):
+                matches.append(str(path))
+        if len(matches) > 1:
+            raise CommandExecutionError(
+                "Multiple automatic checkpoints match; specify checkpoint_file"
+            )
+        return next(iter(matches), None)
+
     @contextmanager
-    def _lock(self):
-        path = Path(self.checkpoint_file)
+    def _lock(self, checkpoint_file=None):
+        path = Path(checkpoint_file or self.checkpoint_file)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w") as stream:
@@ -561,7 +601,7 @@ class VcfUpgradeOrchestrator:
         expanded.sort(key=lambda spec: COMPONENT_ORDER.index(spec["type"]))
         return expanded
 
-    def _resolve_targets(self, expanded, started):
+    def _resolve_targets(self, expanded, started, recorded):
         """Fill in the target of specs that have none; return name -> reason for those to skip.
 
         A component with checkpointed progress keeps its recorded target, so a newer depot
@@ -573,8 +613,9 @@ class VcfUpgradeOrchestrator:
             return {}
         skipped = {}
         for spec in missing:
-            target = started.get(spec["name"], {}).get("targetVersion")
-            if not target:
+            name = spec["name"]
+            target = recorded.get(name, started.get(name, {}).get("targetVersion"))
+            if not target and name not in recorded:
                 bundle = self.provider.latest_bundle(spec["type"])
                 target = bundle.get("version") if bundle else None
             if target:
@@ -660,8 +701,15 @@ class VcfUpgradeOrchestrator:
         if boolean(sync_depot) and not dry_run:
             # Refresh the catalog first so newly published bundles can be found below.
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
-        started = self._load()["components"]
-        skipped = self._resolve_targets(expanded, started)
+        if self._checkpoint_prefix:
+            self.checkpoint_file = self._existing_auto_checkpoint()
+        checkpoint = self._load()
+        started = checkpoint["components"]
+        skipped = self._resolve_targets(expanded, started, checkpoint.get("targets", {}))
+        targets = {spec["name"]: spec["target_version"] for spec in expanded}
+        if self._checkpoint_prefix and self.checkpoint_file is None and any(targets.values()):
+            self.checkpoint_file = self._target_checkpoint(targets)
+            started = self._load()["components"]
         bundles = {}
         for spec in expanded:
             if spec["name"] in skipped:
@@ -754,7 +802,14 @@ class VcfUpgradeOrchestrator:
                     else "VCF host image already imported"
                 )
             return self.result(changed, comment, sequence=results)
-        with self._lock():
+        with ExitStack() as locks:
+            if self._checkpoint_prefix:
+                # Serialize discovery across builds as well as writes to the selected file.
+                locks.enter_context(self._lock(self._checkpoint_prefix[:-1]))
+                current = self._existing_auto_checkpoint()
+                if current and current != self.checkpoint_file:
+                    raise CommandExecutionError("Automatic checkpoint changed; retry the upgrade")
+            locks.enter_context(self._lock())
             state = self._load()
             if state.get("components"):
                 if reset_checkpoint:
@@ -766,6 +821,8 @@ class VcfUpgradeOrchestrator:
                         "Checkpoint belongs to a different endpoint, target or sequence"
                     )
             state["fingerprint"] = fingerprint
+            if self._checkpoint_prefix:
+                state["targets"] = targets
             self._save(state)
             results = list(marks.values())
             for spec in runnable:

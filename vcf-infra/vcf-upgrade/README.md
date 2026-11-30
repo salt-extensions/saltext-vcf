@@ -99,12 +99,12 @@ in SDDC Manager before starting a new image-based upgrade for the same cluster.
 
 ## Target build
 
-`target_build` (or `target_version`) is optional per entry. Without one, the newest upgrade
-bundle for that component in the depot is used after the online depot sync. Once a component
-has started, its recorded target is
-kept on reruns, so a newer build published mid-upgrade does not change it; remove that
-component's checkpoint to pick up a newer build. Without a target the checkpoint is named
-`<host>-<type>-latest.json`.
+`target_build` (or `target_version`) is optional per entry. When omitted, the newest upgrade
+bundle for that component in the depot is used after the online depot sync. The default
+checkpoint is named `<host>-<type>-<target-build>.json` using the resolved bundle version.
+Host upgrades include the cluster ID before the target build. A rerun reuses the recorded
+target.
+Archive the checkpoint after confirming the upgrade has finished to pick up a newer build.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.

@@ -38,9 +38,11 @@ saltext.vcf:
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
 under the common `saltext.vcf:vcf_upgrade` key. The checkpoint defaults to
-`<Salt cachedir>/<host>-<component_type>-<target_build>.json` (host from the SDDC Manager
-connection; a sequence joins its component types with `+`); use one shared checkpoint for concurrent
-calls concerning the same upgrade. Do not mix standalone and ported workers.
+`<Salt cachedir>/<host>-<component_type>-<target_build>.json`. The host comes from the SDDC Manager
+connection. When no target is provided, the filename uses the bundle version selected from the depot.
+An automatically named sequence joins its component types with `_` and its distinct resolved
+builds with `+`. Use one shared checkpoint for concurrent calls concerning the same upgrade.
+Do not mix standalone and ported workers.
 
 ## Discover, preview, and execute
 

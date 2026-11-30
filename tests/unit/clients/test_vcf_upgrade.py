@@ -1818,3 +1818,38 @@ def test_default_checkpoint_name_uses_host_component_and_target(monkeypatch):
     # Calls with no component/target keep the legacy shared name.
     opts["pillar"] = {}
     assert execution._orch().checkpoint_file == "/cache/vcf-upgrade.json"
+
+
+def test_depot_target_checkpoint_is_reused_between_stages(monkeypatch, tmp_path, workflow):
+    _, provider = workflow
+    provider.latest_bundle = Mock(return_value=bundle())
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
+    monkeypatch.setattr(execution, "_u", dict)
+    monkeypatch.setattr(execution, "_provider", lambda **kwargs: provider)
+    expected = tmp_path / "manager.test-SDDC_MANAGER-9.1.0-123.json"
+
+    result = execution.run(stage="precheck")
+    assert result["data"]["checkpointFile"] == str(expected)
+    assert expected.is_file()
+
+    provider.latest_bundle.return_value = bundle(version="9.1.0-456")
+    assert execution.run(stage="upgrade")["data"]["checkpointFile"] == str(expected)
+    assert execution.run(stage="report")["data"]["checkpointFile"] == str(expected)
+    provider.latest_bundle.assert_called_once_with("SDDC_MANAGER")
+    provider.create_upgrade.assert_called_once()
+    assert sorted(tmp_path.glob("*.json")) == [expected]
+
+
+def test_run_sequence_checkpoint_uses_depot_target(monkeypatch, tmp_path, workflow):
+    _, provider = workflow
+    provider.latest_bundle = Mock(side_effect=[bundle(), None])
+    sequence = ["SDDC_MANAGER", {"type": "HCX", "skip_inapplicable": True}]
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
+    monkeypatch.setattr(execution, "_u", lambda: {"sequence": sequence})
+    monkeypatch.setattr(execution, "_provider", lambda **kwargs: provider)
+
+    expected = tmp_path / "manager.test-SDDC_MANAGER_HCX-9.1.0-123.json"
+    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
+    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
+    assert provider.latest_bundle.call_count == 2
+    assert sorted(tmp_path.glob("*.json")) == [expected]

@@ -13,6 +13,7 @@ from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.utils import vcenter
 from saltext.vcf.utils.vcf_upgrade_orchestrator import VcfUpgradeOrchestrator
+from saltext.vcf.utils.vcf_upgrade_orchestrator import checkpoint_part
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import boolean
 
@@ -142,28 +143,22 @@ def _prepare_host_image(provider, profile, spec, bundle, image_name):
     )
 
 
-def _safe(value):
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._") or "unknown"
-
-
-def _default_checkpoint(provider, component_type, target_build):
-    """``<cachedir>/<host>-<component_type>-<target_build>.json`` for this upgrade."""
-    cachedir = __opts__.get("cachedir", "/var/cache/salt/minion")
-    if not (component_type and target_build):
-        return cachedir + "/vcf-upgrade.json"
-    host = urlsplit(provider.client.base_url).hostname
-    name = "-".join(_safe(part) for part in (host, component_type, target_build))
-    return f"{cachedir}/{name}.json"
-
-
 def _orch(checkpoint_file=None, component_type=None, target_build=None, **kwargs):
     provider = _provider(**kwargs)
-    path = (
-        checkpoint_file
-        or _u().get("checkpoint_file")
-        or _default_checkpoint(provider, component_type, target_build)
-    )
-    return VcfUpgradeOrchestrator(provider, log, path)
+    path = checkpoint_file or _u().get("checkpoint_file")
+    if path:
+        return VcfUpgradeOrchestrator(provider, log, path)
+    cachedir = __opts__.get("cachedir", "/var/cache/salt/minion")
+    shared_path = f"{cachedir}/vcf-upgrade.json"
+    if not component_type:
+        return VcfUpgradeOrchestrator(provider, log, shared_path)
+    host = urlsplit(provider.client.base_url).hostname
+    prefix = f"{cachedir}/{checkpoint_part(host)}-{checkpoint_part(component_type)}-"
+    if target_build:
+        return VcfUpgradeOrchestrator(
+            provider, log, f"{prefix}{checkpoint_part(target_build)}.json"
+        )
+    return VcfUpgradeOrchestrator(provider, log, checkpoint_prefix=prefix)
 
 
 def list_target_versions(
@@ -286,8 +281,7 @@ def _single(
     label = str(spec["type"]).upper()
     if merged.get("cluster_id"):
         label += "-" + str(merged["cluster_id"])  # one checkpoint per HOST cluster
-    # Without a target the newest depot bundle is used; name the checkpoint "latest".
-    orch = _orch(checkpoint_file, label, target or "latest", **kwargs)
+    orch = _orch(checkpoint_file, label, target, **kwargs)
     prepare_host_image = None
     if stage == "image":
         prepare_host_image = partial(_prepare_host_image, orch.provider, kwargs.get("profile"))
