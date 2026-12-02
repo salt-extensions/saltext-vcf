@@ -685,6 +685,93 @@ def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(wo
     obj.create_upgrade.assert_called_once()
 
 
+def completed_edge_upgrade():
+    return {
+        "id": "edge-upgrade-1",
+        "status": "COMPLETED_WITH_SUCCESS",
+        "bundleId": "bundle-1",
+        "resourceUpgradeSpecs": [{"type": "DOMAIN", "resourceId": "domain-1"}],
+        "nsxtUpgradeUserInputSpec": {
+            "nsxtUpgradeOptions": {"isMpUpgrade": False, "isDatapathApplianceUpgrade": True}
+        },
+    }
+
+
+@pytest.mark.parametrize("previous_create_attempt", [False, True])
+def test_completed_edge_upgrade_is_skipped_on_another_minion(workflow, previous_create_attempt):
+    orch, obj = workflow
+    spec = {"type": "NSX_EDGE", "skip_inapplicable": True}
+    obj.client.get.return_value = {"nsxtCluster": {"id": "nsx-1"}}
+    if previous_create_attempt:
+        obj.client.elements.return_value = []
+        obj.create_upgrade.side_effect = ERROR("bundle not available")
+        with pytest.raises(ERROR, match="bundle not available"):
+            orch.sequence([spec], "9.1.0-123", stage="precheck")
+        obj.create_upgrade.reset_mock()
+    obj.client.elements.return_value = [completed_edge_upgrade()]
+    checkpoint = orch._load()
+
+    for stage in ("validate", "precheck", "upgrade", "report"):
+        result = orch.sequence([spec], "9.1.0-123", stage=stage)
+        assert result["changed"] is False
+        assert result["data"]["sequence"][0]["skipped"] is True
+        assert "NSX datapath upgrade edge-upgrade-1 already completed" in result["comment"]
+
+    obj.client.elements.assert_called_with(
+        "/v1/upgrades", {"domainId": "domain-1", "bundleId": "bundle-1"}
+    )
+    obj.create_upgrade.assert_not_called()
+    obj.start_precheck.assert_not_called()
+    assert orch._load() == checkpoint
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {},
+        {"resourceType": "DOMAIN", "resourceUpgradeSpecs": [{"resourceId": "domain-1"}]},
+    ],
+)
+def test_edge_skip_reads_details_when_history_omits_nsx_options(provider, scope):
+    detail = completed_edge_upgrade()
+    detail.pop("resourceUpgradeSpecs")
+    detail.update(scope)
+    provider.client.elements.return_value = [
+        {key: detail[key] for key in ("id", "bundleId", "status")}
+    ]
+    provider.client.get.side_effect = [{"nsxtCluster": {"id": "nsx-1"}}, detail]
+
+    assert (
+        provider.inapplicable_reason("NSX_EDGE", "domain-1", "9.1.0-123", bundle_id="bundle-1")
+        == "NSX datapath upgrade edge-upgrade-1 already completed for 9.1.0-123"
+    )
+    provider.client.get.assert_called_with("/v1/upgrades/edge-upgrade-1")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"status": "FAILED"},
+        {"bundleId": "other-bundle"},
+        {"resourceUpgradeSpecs": [{"type": "DOMAIN", "resourceId": "other-domain"}]},
+        {"nsxtUpgradeUserInputSpec": {"nsxtUpgradeOptions": {"isMpUpgrade": True}}},
+        {
+            "nsxtUpgradeUserInputSpec": {
+                "nsxtUpgradeOptions": {"isDatapathApplianceUpgrade": True},
+                "nsxtEdgeClusterUpgradeSpecs": [{"edgeClusterId": "selected-edge"}],
+            }
+        },
+    ],
+)
+def test_unrelated_upgrade_history_does_not_skip_edge_upgrade(provider, override):
+    provider.client.get.return_value = {"nsxtCluster": {"id": "nsx-1"}}
+    provider.client.elements.return_value = [{**completed_edge_upgrade(), **override}]
+    assert (
+        provider.inapplicable_reason("NSX_EDGE", "domain-1", "9.1.0-123", bundle_id="bundle-1")
+        is None
+    )
+
+
 def test_no_target_uses_latest_depot_bundle(workflow):
     orch, obj = workflow
     obj.inapplicable_reason = Mock(return_value=None)

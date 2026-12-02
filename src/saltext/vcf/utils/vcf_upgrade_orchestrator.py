@@ -630,9 +630,9 @@ class VcfUpgradeOrchestrator:
     def _inapplicable(self, expanded, started, bundles):
         """Map name -> reason for ``skip_inapplicable`` specs that need no upgrade.
 
-        Checkpointed components normally resume. A previous HCX create attempt without an
-        upgrade ID can be skipped if inventory confirms HCX is absent. Keep its checkpoint
-        so that an uncertain submission still requires reconciliation if HCX later appears.
+        Checkpointed components normally resume. A create attempt without an upgrade ID
+        can be skipped when HCX is absent or SDDC Manager confirms the Edge datapath
+        already completed for the selected bundle. Keep the saved submission intent.
         """
         wanted = [s for s in expanded if boolean(s.get("skip_inapplicable", False))]
         if not wanted:
@@ -641,18 +641,30 @@ class VcfUpgradeOrchestrator:
         for spec in wanted:
             checkpoint = started.get(spec["name"], {})
             phase = checkpoint.get("phase")
-            check_hcx_presence = (
-                spec["type"] == "HCX" and phase == "CREATING" and not checkpoint.get("upgradeId")
+            check_unconfirmed_create = (
+                spec["type"] in {"HCX", "NSX_EDGE"}
+                and phase == "CREATING"
+                and not checkpoint.get("upgradeId")
             )
-            if phase and not check_hcx_presence:
+            if phase and not check_unconfirmed_create:
                 continue
             domain_id = spec["domain_id"] or self.provider.management_domain_id()
+            bundle_id = bundles[spec["name"]]["id"]
+            if (
+                check_unconfirmed_create
+                and spec["type"] == "NSX_EDGE"
+                and (
+                    checkpoint.get("domainId") != domain_id
+                    or checkpoint.get("bundleId") != bundle_id
+                )
+            ):
+                continue
             reason = self.provider.inapplicable_reason(
                 spec["type"],
                 domain_id,
                 spec["target_version"],
                 (spec.get("options") or {}).get("cluster_id"),
-                bundle_id=bundles[spec["name"]]["id"],
+                bundle_id=bundle_id,
             )
             if reason:
                 self.log.info("Skipping %s: %s", spec["name"], reason)

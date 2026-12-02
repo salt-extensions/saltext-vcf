@@ -323,6 +323,51 @@ class VcfUpgradeProvider:
             "releasedDate": b.get("releasedDate"),
         }
 
+    def _completed_edge_upgrade(self, domain_id, bundle_id):
+        upgrades = self.client.elements(
+            "/v1/upgrades", {"domainId": domain_id, "bundleId": bundle_id}
+        )
+        for upgrade in upgrades:
+            upgrade_id = upgrade.get("id")
+            if not upgrade_id:
+                continue
+            if upgrade.get("bundleId") not in (None, bundle_id):
+                continue
+            status = upgrade.get("status")
+            if status is not None and status not in SUCCESS_UPGRADE:
+                continue
+            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
+            if not all(
+                (
+                    upgrade.get("bundleId"),
+                    upgrade.get("status"),
+                    upgrade.get("resourceUpgradeSpecs"),
+                    nsx.get("nsxtUpgradeOptions"),
+                )
+            ):
+                upgrade = self.upgrade_status(upgrade_id)
+            if upgrade.get("bundleId") != bundle_id or upgrade.get("status") not in SUCCESS_UPGRADE:
+                continue
+            if upgrade.get("resourceType") not in (None, "DOMAIN"):
+                continue
+            resources = upgrade.get("resourceUpgradeSpecs") or []
+            # The list is already filtered by domain. Check the explicit scope when present.
+            if resources and not any(
+                spec.get("resourceId") == domain_id
+                and (spec.get("type") or upgrade.get("resourceType")) in (None, "DOMAIN")
+                for spec in resources
+            ):
+                continue
+            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
+            options = nsx.get("nsxtUpgradeOptions") or {}
+            if (
+                options.get("isDatapathApplianceUpgrade") is True
+                and options.get("isEdgeOnlyUpgrade") is not True
+                and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+            ):
+                return upgrade_id
+        return None
+
     def inapplicable_reason(
         self, component_type, domain_id, target_version, cluster_id=None, *, bundle_id=None
     ):
@@ -350,22 +395,23 @@ class VcfUpgradeProvider:
                 raise
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 return f"cluster {cluster_id} is not in the domain"
-        if ctype == "NSX_EDGE":
-            return None  # no inventory version to compare
         if not bundle_id:
             bundle = self.find_bundle(ctype, target_version)
             if not bundle:
                 return None
             bundle_id = bundle["id"]
+        if ctype == "NSX_EDGE":
+            upgrade_id = self._completed_edge_upgrade(domain_id, bundle_id)
+            if upgrade_id:
+                return f"NSX datapath upgrade {upgrade_id} already completed for {target_version}"
+            return None
         try:
             health = self.validate_post_upgrade(
                 domain_id, ctype, target_version, bundle_id=bundle_id, cluster_id=cluster_id
             )
         except CommandExecutionError:
             return None
-        if health.get("healthy"):
-            return f"already at {health.get('expectedVersion')}"
-        return None
+        return f"already at {health.get('expectedVersion')}" if health.get("healthy") else None
 
     def _nsxt_fqdn(self, domain_id):
         d = self.client.get(f"/v1/domains/{domain_id}")
