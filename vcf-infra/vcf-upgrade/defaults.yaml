@@ -1,9 +1,23 @@
-# An explicit target and existing SDDC Manager connection pillar are required.
+# Read SDDC Manager and vCenter connections from saltext.vcf pillar.
+# A null target selects the latest matching depot bundle.
 component_type: SDDC_MANAGER
 target_version: null
 target_build: null
 domain_id: null
 profile: null
 checkpoint_file: null
-sequence: null
+depot:
+  type: online
+sequence:
+  - type: SDDC_MANAGER
+  - type: HCX
+  - type: NSX_T_MANAGER
+    options:
+      nsx_mp_upgrade: true
+      nsx_datapath_appliance_upgrade: false
+  - type: VCENTER
+    options:
+      vcenter_upgrade_mechanism: InPlace
+  - type: HOST
+  - type: NSX_EDGE
 options: {}

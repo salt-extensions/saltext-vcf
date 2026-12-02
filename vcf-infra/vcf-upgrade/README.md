@@ -25,9 +25,10 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 A component starts only when the previous component's SLS fully succeeded; the first failure
 stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.vcenter`.
 
-Each component reads its entries from `saltext.vcf:vcf_upgrade:sequence` (the same entries as
-before: `type`, `target_build`, `options`, `clusters` for `HOST`). Without a `sequence`, the
-single `component_type` request is used.
+The formula defaults to the full sequence in the table and syncs the online depot. Use
+`saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
+`target_build`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
+a `sequence` selects just that component.
 
 ## ESXi image configuration
 
