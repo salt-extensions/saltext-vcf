@@ -1,3 +1,17 @@
 {% import_yaml "fleet-lcm-upgrade/defaults.yaml" as defaults %}
 
 {% set cfg = salt['pillar.get']('fleet-lcm-upgrade', default=defaults, merge=True) %}
+
+{# Resolve Vault path: check top-level RaaS pillar 'vault_path', nested 'fleet-lcm-upgrade:connection:vault_path', or fallback to minion IP #}
+{% set default_vault_path = 'secret/groups/VCF_DIAGNOSTICS/salt_hosts/' ~ grains.get('fqdn_ip4', [grains['id']])[0] %}
+{% set vault_path = salt['pillar.get'](
+    'vault_path',
+    cfg.connection.get('vault_path', default_vault_path)
+) %}
+
+{# Fetch password from Vault unless explicitly set in Pillar #}
+{% if not cfg.connection.get('password') %}
+  {% do cfg['connection'].update({
+      'password': salt['vault.read_secret'](vault_path, 'password')
+  }) %}
+{% endif %}
