@@ -36,17 +36,78 @@ mgmt-upgrade-{{ slug }}-precheck:
     - require:
       - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-validate
 
+notify-mgmt-upgrade-{{ slug }}-precheck:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Precheck"
+        status: "Completed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %}"
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-precheck
+
+notify-mgmt-upgrade-{{ slug }}-precheck-failed:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Precheck"
+        status: "Failed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %} | Check minion job output for error details."
+    - onfail:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-precheck
+
 mgmt-upgrade-{{ slug }}-upgrade:
   vcf_mgmt_components_upgrade.component_upgraded:
 {{ args(ctype) }}
     - timeout_seconds: {{ up.apply_timeout_seconds }}
     - poll_interval_seconds: {{ up.poll_interval_seconds }}
     - require:
-      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-precheck
+      - event: notify-mgmt-upgrade-{{ slug }}-precheck
+
+notify-mgmt-upgrade-{{ slug }}-upgrade:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Upgrade"
+        status: "Completed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %}"
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-upgrade
+
+notify-mgmt-upgrade-{{ slug }}-upgrade-failed:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Upgrade"
+        status: "Failed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %} | Check minion job output for error details."
+    - onfail:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-upgrade
 
 mgmt-upgrade-{{ slug }}-report:
   vcf_mgmt_components_upgrade.component_reported:
 {{ args(ctype) }}
     - require:
       - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-upgrade
+
+notify-mgmt-upgrade-{{ slug }}-report:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Report"
+        status: "Completed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %}"
+    - require:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-report
+
+notify-mgmt-upgrade-{{ slug }}-report-failed:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "Component {{ ctype }} ({{ slug }}): Report"
+        status: "Failed"
+        details: "Host: {{ conn.host }}{% if up.target_version %} | Target: {{ up.target_version }}{% endif %} | Check minion job output for error details."
+    - onfail:
+      - vcf_mgmt_components_upgrade: mgmt-upgrade-{{ slug }}-report
+
 {% endmacro %}

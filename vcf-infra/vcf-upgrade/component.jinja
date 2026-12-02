@@ -1,9 +1,9 @@
 {#- Emits one VCF component as separate steps: [image for HOST] -> validate -> precheck -> upgrade -> report.
 
-    - vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
+- vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
       previous component, so each component SLS also runs alone.
-    - Not configured in pillar: only a no-op "not configured" state is emitted.
-    - vcf-upgrade-<slug>[-<cluster>]-<step>, per configured entry (one per HOST cluster; a
+- Not configured in pillar: only a no-op "not configured" state is emitted.
+- vcf-upgrade-<slug>[-<cluster>]-<step>, per configured entry (one per HOST cluster; a
       cluster starts after the previous cluster's report):
         validate  no changes: target, bundle and applicability (absent / already at target
                   components are skipped by every step)
@@ -12,7 +12,7 @@
         report    verifies the target version in the inventory
       Each step resumes from the component's own checkpoint file, so a run shows which
       component and step failed and a rerun continues from there.
-    - HOST entries without a cluster list discover and process their clusters at runtime. -#}
+- HOST entries without a cluster list discover and process their clusters at runtime. -#}
 {% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
 
 {% macro args(item, ctype, slug) %}
@@ -40,9 +40,24 @@
 {%- endmacro %}
 
 {% macro component(slug, ctype) %}
+{% set running_jobs = salt['saltutil.running']() %}
+{% set active_jid = running_jobs[0]['jid'] if running_jobs else '' %}
+
 vcf-upgrade-{{ slug }}-gate:
   test.succeed_without_changes:
     - name: "VCF upgrade {{ ctype }}: ready to start"
+
+notify-vcf-upgrade-{{ slug }}-gate:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "VCF Upgrade {{ ctype }} ({{ slug }}): Gate Ready"
+        status: "Completed"
+        details: "Domain: {{ cfg.domain_id | default('N/A') }} | Ready to start"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+    - require:
+      - test: vcf-upgrade-{{ slug }}-gate
 
 {% set entries = [] %}
 {% for entry in by_type.get(ctype, []) %}
@@ -73,12 +88,26 @@ vcf-upgrade-{{ slug }}:
   test.succeed_without_changes:
     - name: "VCF upgrade {{ ctype }}: not configured, skipped"
     - require:
-      - test: vcf-upgrade-{{ slug }}-gate
+      - event: notify-vcf-upgrade-{{ slug }}-gate
+
+notify-vcf-upgrade-{{ slug }}-skipped:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "VCF Upgrade {{ ctype }} ({{ slug }}): Upgrade"
+        status: "Skipped"
+        details: "Not configured in pillar"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+    - require:
+      - test: vcf-upgrade-{{ slug }}
 {% endif %}
 
-{% set last = namespace(id='vcf-upgrade-' ~ slug ~ '-gate', mod='test') %}
+{% set last = namespace(id='notify-vcf-upgrade-' ~ slug ~ '-gate', mod='event') %}
 {% for item in entries %}
 {%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
+{%   set target_ver = item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version %}
+{%   set dom_id = item.entry.get('domain_id') or cfg.domain_id %}
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}
 {%   if item.get('discover') %}
 {%     set steps = [('upgrade', 'host_clusters_upgraded')] %}
@@ -86,13 +115,44 @@ vcf-upgrade-{{ slug }}:
 {%     set steps = [('image', 'host_image_imported')] + steps %}
 {%   endif %}
 {%   for step, func in steps %}
+{%     set scope_label = ("Domain Entry: " ~ item.suffix) if item.get('discover') else (("Cluster: " ~ item.suffix) if item.suffix else "") %}
+{%     set step_label = "VCF Upgrade " ~ ctype ~ " (" ~ slug ~ (", " ~ scope_label if scope_label else "") ~ "): " ~ (step | capitalize) %}
+{%     set state_key = "vcf_upgrade_|-" ~ base ~ "-" ~ step ~ "|-" ~ base ~ "-" ~ step ~ "|-" ~ func %}
+
 {{ base }}-{{ step }}:
   vcf_upgrade.{{ func }}:
 {{ args(item, ctype, slug) }}
     - require:
       - {{ last.mod }}: {{ last.id }}
-{%     set last.id = base ~ '-' ~ step %}
-{%     set last.mod = 'vcf_upgrade' %}
+
+notify-{{ base }}-{{ step }}:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: {{ step_label | tojson }}
+        status: "Completed"
+        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+        state_key: {{ state_key | tojson }}
+    - require:
+      - vcf_upgrade: {{ base }}-{{ step }}
+
+notify-{{ base }}-{{ step }}-failed:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: {{ step_label | tojson }}
+        status: "Failed"
+        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+        state_key: {{ state_key | tojson }}
+    - onfail:
+      - vcf_upgrade: {{ base }}-{{ step }}
+
+{%     set last.id = 'notify-' ~ base ~ '-' ~ step %}
+{%     set last.mod = 'event' %}
 {%   endfor %}
 {% endfor %}
 {% endmacro %}
