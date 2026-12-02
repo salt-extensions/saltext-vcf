@@ -1,8 +1,19 @@
 """VCF upgrades through SDDC Manager. Configure ``saltext.vcf:sddc_manager`` and ``saltext.vcf:vcf_upgrade`` pillar."""
 
 import logging
+import re
+from functools import partial
+from urllib.parse import urlsplit
 
+import requests
+
+from saltext.vcf.clients import cluster_config_software
+from saltext.vcf.clients import esxi_vlcm
+from saltext.vcf.clients.vcf_upgrade import _id
+from saltext.vcf.clients.vcf_upgrade import _version
+from saltext.vcf.utils import vcenter
 from saltext.vcf.utils.vcf_upgrade_orchestrator import VcfUpgradeOrchestrator
+from saltext.vcf.utils.vcf_upgrade_orchestrator import checkpoint_part
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import boolean
 
@@ -39,13 +50,115 @@ def _sync_depot_enabled(cfg):
     )
 
 
-def _orch(checkpoint_file=None, **kwargs):
-    path = (
-        checkpoint_file
-        or _u().get("checkpoint_file")
-        or (__opts__.get("cachedir", "/var/cache/salt/minion") + "/vcf-upgrade.json")
+def _esx_release_and_build(version):
+    # vLCM uses release-update-patch metadata before the final build (e.g. 8.0.3-0.20.24022510).
+    version = re.sub(r"(?<=-)\d+\.\d+\.(?=\d+$)", "0.0.", version)
+    release, build = _version(version)
+    return release[:3], build
+
+
+def _host_image_version(requested, target, profile):
+    target_release, target_build = _esx_release_and_build(target)
+    if requested is not None:
+        if not isinstance(requested, str) or not requested.strip():
+            raise CommandExecutionError("esx_version must be a vCenter depot version string")
+        release, build = _esx_release_and_build(requested)
+        if not build or release != target_release or (target_build and build != target_build):
+            raise CommandExecutionError(
+                "esx_version must match the selected HOST bundle's ESXi build"
+            )
+        return requested
+
+    if not target_build:
+        raise CommandExecutionError(
+            f"HOST bundle ESXi version {target} has no build number; set esx_version explicitly"
+        )
+    matches = set()
+    for image in esxi_vlcm.depot_base_images(__opts__, profile=profile):
+        version = image.get("version")
+        if not isinstance(version, str):
+            continue
+        try:
+            if _esx_release_and_build(version) == (target_release, target_build):
+                matches.add(version)
+        except CommandExecutionError:
+            continue
+    if target in matches:
+        return target
+    if len(matches) != 1:
+        detail = ", ".join(sorted(matches)) if matches else "none"
+        raise CommandExecutionError(
+            f"Expected one vCenter depot base image for HOST bundle ESXi version {target}; "
+            f"matches: {detail}"
+        )
+    return matches.pop()
+
+
+def _create_host_image(provider, profile, cluster_id, cluster_mor, vcenter_id, image_name, version):
+    draft = cluster_config_software.draft_create(__opts__, cluster_mor, profile=profile)
+    try:
+        cluster_config_software.draft_update_base_image(
+            __opts__, cluster_mor, draft, version, profile=profile
+        )
+    except requests.RequestException:
+        try:
+            cluster_config_software.draft_delete(__opts__, cluster_mor, draft, profile=profile)
+        except requests.RequestException:
+            log.warning("Could not clean up vCenter image draft %s for %s", draft, cluster_mor)
+        raise
+
+    task = esxi_vlcm.draft_commit(
+        __opts__,
+        cluster_mor,
+        draft,
+        message=f"Configured image {image_name} ({version})",
+        profile=profile,
     )
-    return VcfUpgradeOrchestrator(_provider(**kwargs), log, path)
+    result = esxi_vlcm.wait_for_task(__opts__, task, timeout=600, poll_interval=5, profile=profile)
+    if result.get("synchronous"):
+        raise CommandExecutionError("Could not confirm completion of the vCenter image commit task")
+    return provider.import_host_personality(image_name, vcenter_id, cluster_id)
+
+
+def _prepare_host_image(provider, profile, spec, bundle, image_name):
+    cluster_id = _id(spec["options"]["cluster_id"], "cluster_id")
+    cluster = provider.client.get(f"/v1/clusters/{cluster_id}")
+    registered_vcenter = cluster.get("vcenter") or {}
+    vc = vcenter.get_config(__opts__, profile=profile)
+    if not all(vc[key] for key in ("host", "username", "password")):
+        raise CommandExecutionError("Configure vCenter connection credentials for the HOST cluster")
+    if vc["host"].rstrip(".").lower() != (registered_vcenter.get("fqdn") or "").rstrip(".").lower():
+        raise CommandExecutionError("Configured vCenter host must match the HOST cluster's vCenter")
+    target = provider._component_to_version(bundle["id"], "HOST")
+    version = _host_image_version(spec["host_image"].get("esx_version"), target, profile)
+    return partial(
+        _create_host_image,
+        provider,
+        profile,
+        cluster_id,
+        _id(cluster.get("managedObjectReferenceId"), "vCenter cluster MoRef"),
+        _id(registered_vcenter.get("id"), "vCenter inventory ID"),
+        image_name,
+        version,
+    )
+
+
+def _orch(checkpoint_file=None, component_type=None, target_build=None, **kwargs):
+    provider = _provider(**kwargs)
+    path = checkpoint_file or _u().get("checkpoint_file")
+    if path:
+        return VcfUpgradeOrchestrator(provider, log, path)
+    cachedir = __opts__.get("cachedir", "/var/cache/salt/minion")
+    shared_path = f"{cachedir}/vcf-upgrade.json"
+    if not component_type:
+        return VcfUpgradeOrchestrator(provider, log, shared_path)
+    host = urlsplit(provider.client.base_url).hostname
+    prefix = f"{cachedir}/{checkpoint_part(host)}-{checkpoint_part(component_type)}-"
+    if target_build:
+        return VcfUpgradeOrchestrator(
+            provider, log, f"{prefix}{checkpoint_part(target_build)}.json"
+        )
+    return VcfUpgradeOrchestrator(provider, log, checkpoint_prefix=prefix)
 
 
 def list_target_versions(
@@ -141,10 +254,15 @@ def _single(
     dry_run,
     create_only,
     kwargs,
+    skip_inapplicable=False,
+    stage="all",
+    host_image=None,
 ):
     cfg = _u()
     merged = dict(cfg.get("options") or {})
     merged.update(options or {})
+    if host_image is not None:
+        merged.pop("personality_id", None)
     spec = {
         "type": component_type or cfg.get("component_type", "SDDC_MANAGER"),
         "options": merged,
@@ -155,15 +273,28 @@ def _single(
             else schedule_for_later
         ),
         "scheduled_timestamp": scheduled_timestamp or cfg.get("scheduled_timestamp"),
+        "skip_inapplicable": skip_inapplicable,
     }
-    return _orch(checkpoint_file, **kwargs).sequence(
+    if host_image is not None:
+        spec["host_image"] = host_image
+    target = target_version or cfg.get("target_build") or cfg.get("target_version")
+    label = str(spec["type"]).upper()
+    if merged.get("cluster_id"):
+        label += "-" + str(merged["cluster_id"])  # one checkpoint per HOST cluster
+    orch = _orch(checkpoint_file, label, target, **kwargs)
+    prepare_host_image = None
+    if stage == "image":
+        prepare_host_image = partial(_prepare_host_image, orch.provider, kwargs.get("profile"))
+    return orch.sequence(
         [spec],
-        target_version or cfg.get("target_build") or cfg.get("target_version"),
+        target,
         domain_id or cfg.get("domain_id"),
         cfg.get("lifecycle"),
         dry_run=dry_run,
         create_only=create_only,
         sync_depot=_sync_depot_enabled(cfg),
+        stage=stage,
+        prepare_host_image=prepare_host_image,
     )
 
 
@@ -261,9 +392,20 @@ def run(
     options=None,
     checkpoint_file=None,
     dry_run=False,
+    skip_inapplicable=False,
+    stage="all",
+    host_image=None,
     **kwargs,
 ):
     """Run/resume one component through download, precheck, execution and verification.
+
+    ``stage`` runs one step only: ``image`` (create and import the HOST image),
+    ``validate`` (no changes), ``precheck`` (bundle, draft and
+    prechecks; never starts the upgrade), ``upgrade`` (execute and wait) or ``report``
+    (post-upgrade verification). Each step resumes from the checkpoint.
+
+    With ``skip_inapplicable``, skip a component that is absent from the domain,
+    is already at the target, or has no matching upgrade bundle in the depot.
 
     CLI Example:
 
@@ -283,7 +425,72 @@ def run(
         dry_run,
         False,
         kwargs,
+        skip_inapplicable,
+        stage,
+        host_image,
     )
+
+
+def run_host_clusters(
+    target_version=None,
+    domain_id=None,
+    draft_mode=None,
+    schedule_for_later=None,
+    scheduled_timestamp=None,
+    options=None,
+    checkpoint_file=None,
+    host_image=None,
+    dry_run=False,
+    **kwargs,
+):
+    """Discover a domain's clusters and run the HOST upgrade for each one in order."""
+    cfg = _u()
+    provider = _provider(**kwargs)
+    domain_id = _id(
+        domain_id or cfg.get("domain_id") or provider.management_domain_id(), "domain_id"
+    )
+    clusters = provider.client.elements("/v1/clusters", {"domainId": domain_id})
+    cluster_ids = sorted({_id(cluster.get("id"), "cluster_id") for cluster in clusters})
+    if not cluster_ids:
+        return VcfUpgradeOrchestrator.result(
+            False, f"No clusters to upgrade in domain {domain_id}", clusters=[]
+        )
+
+    if not checkpoint_file and cfg.get("checkpoint_file"):
+        checkpoint_file = f"{cfg['checkpoint_file']}.host"
+    results = []
+    skipped = []
+    for cluster_id in cluster_ids:
+        log.info("Processing HOST upgrade for cluster %s in domain %s", cluster_id, domain_id)
+        args = {
+            "component_type": "HOST",
+            "target_version": target_version,
+            "domain_id": domain_id,
+            "draft_mode": draft_mode,
+            "schedule_for_later": schedule_for_later,
+            "scheduled_timestamp": scheduled_timestamp,
+            "options": dict(options or {}, cluster_id=cluster_id),
+            "checkpoint_file": f"{checkpoint_file}.{cluster_id}" if checkpoint_file else None,
+            "host_image": host_image if host_image is not None else {"esx_version": None},
+            "dry_run": dry_run,
+            "skip_inapplicable": True,
+            **kwargs,
+        }
+        image = run(stage="image", **args)
+        result = {"clusterId": cluster_id, "image": image, "changed": image["changed"]}
+        reason = image["data"]["sequence"][0].get("reason")
+        if reason:
+            skipped.append(f"{cluster_id} ({reason})")
+        else:
+            upgrade = run(stage="all", **args)
+            result.update(upgrade=upgrade, changed=image["changed"] or upgrade["changed"])
+        results.append(result)
+
+    changed = any(result["changed"] for result in results)
+    comment = f"HOST upgrades checked for {len(results)} clusters in domain {domain_id}"
+    if skipped:
+        comment += ". Skipped " + ", ".join(skipped)
+    return VcfUpgradeOrchestrator.result(changed, comment, clusters=results)
 
 
 def start_precheck(upgrade_id, domain_id, bundle_id, component_type, **kwargs):
@@ -341,9 +548,14 @@ def run_sequence(
     """
     cfg = _u()
     sequence = components if components is not None else cfg.get("sequence")
-    return _orch(checkpoint_file, **kwargs).sequence(
+    target = target_version or cfg.get("target_build") or cfg.get("target_version")
+    types = "+".join(
+        str(item if isinstance(item, str) else item.get("type", "")).upper()
+        for item in sequence or []
+    )
+    return _orch(checkpoint_file, types, target, **kwargs).sequence(
         sequence,
-        target_version or cfg.get("target_build") or cfg.get("target_version"),
+        target,
         domain_id or cfg.get("domain_id"),
         cfg.get("lifecycle"),
         dry_run,

@@ -1,0 +1,32 @@
+connection:
+  # Fleet Lifecycle FQDN: VCF Operations > Build > Lifecycle > VCF Management > Upgrade
+  host: vsp-fleet.vcf.nimbus.internal
+  # VCF Operations FQDN; it brokers the token exchange for Fleet Lifecycle
+  ops_host: ops.vcf.nimbus.internal
+  # VCF Operations credentials
+  username: admin
+  password: ""
+  verify_ssl: false
+
+upgrade:
+  # null selects the latest available release (highest version)
+  target_version: null
+  # null picks the newest READY upgrade plan; set an id to pin one when several exist
+  plan_id: null
+  # Components are upgraded sequentially in this order. null uses the built-in order:
+  # VCF_SDDC_LCM, OPS, VSP, VCFA, OPS_NETWORKS, SALT_RAAS, SALT, OPS_DATA_PLATFORM (VODAP), OPS_LOGS,
+  # TELEMETRY_ACCEPTOR, VIDB, VCF_FLEET_DEPOT. Set a list of componentType names to override.
+  order: null
+  plan_timeout_seconds: 3600
+  apply_timeout_seconds: 21600
+  poll_interval_seconds: 15
+  # seconds to let the appliance create a precheck's child tasks before checking its scope
+  scope_wait_seconds: 15
+  # fire vcf/mgmt-upgrade/<component>/<step>/<start|end> progress events to the master's event bus
+  events: true
+  # re-select the latest version on the plan even when it already targets it (as the UI does);
+  # false leaves an up-to-date plan alone
+  reselect_latest: true
+  # list every deployed component on the plan (those not in the release at their existing version), as
+  # select-latest-version-vcf-ops.sh does; falls back to release components only if the appliance says 403
+  include_existing_components: true

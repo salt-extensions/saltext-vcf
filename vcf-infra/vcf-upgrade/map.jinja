@@ -1,2 +1,28 @@
 {% import_yaml "vcf-upgrade/defaults.yaml" as defaults %}
+
+{% set vcf_pillar = salt['pillar.get']('saltext.vcf', default={}, merge=True) %}
 {% set cfg = salt['pillar.get']('saltext.vcf:vcf_upgrade', default=defaults, merge=True) %}
+
+{#- Resolve password from vault_path inside sddc_manager if password is not explicitly set -#}
+{% set sddc_manager = vcf_pillar.get('sddc_manager', {}) %}
+{% if sddc_manager and not sddc_manager.get('password') and sddc_manager.get('vault_path') %}
+  {% do sddc_manager.update({'password': salt['vault.read_secret'](sddc_manager['vault_path'], 'password')}) %}
+{% endif %}
+
+{#- Resolve password from vault_path inside vcenter if password is not explicitly set -#}
+{% set vcenter = vcf_pillar.get('vcenter', {}) %}
+{% if vcenter and not vcenter.get('password') and vcenter.get('vault_path') %}
+  {% do vcenter.update({'password': salt['vault.read_secret'](vcenter['vault_path'], 'password')}) %}
+{% endif %}
+
+{#- Group the requested components by type. Without an explicit `sequence`, the single
+    `component_type` request is used. A component with no entry is skipped by its SLS. -#}
+{% set items = cfg.sequence if cfg.sequence is not none else [{'type': cfg.component_type, 'options': cfg.options, 'clusters': cfg.get('clusters'), 'esx_version': cfg.get('esx_version')}] %}
+{% set by_type = {} %}
+{% for raw in items %}
+{%   set entry = {'type': raw} if raw is string else raw %}
+{%   if entry.get('enabled', true) %}
+{%     set ctype = entry.type | upper %}
+{%     set _ = by_type.setdefault(ctype, []).append(entry) %}
+{%   endif %}
+{% endfor %}

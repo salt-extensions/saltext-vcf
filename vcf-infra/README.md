@@ -22,9 +22,11 @@ vcf-infra/
 ├── esxi-config/
 ├── esxi-kernel-module/
 ├── esxi-shell-access/
+├── fleet-lcm-upgrade/
 ├── guest-vm-vccluster/
 ├── installer-depot/
 ├── log-forwarder/
+├── mgmt-components-upgrade/
 ├── nsx-edge-cluster/
 ├── nsxt-dhcp/
 ├── nsxt-firewall-policy/
@@ -175,6 +177,8 @@ bridges** below for which of those are actually safe to re-run.
 | `vc-dvs-nioc-vccluster/` | `vcf_vcenter_dvs_nioc_vccluster.nioc_enabled` | Yes |
 | `vc-dvs-portgroup/` | `vcf_vim_dvs.portgroup_present` + `portgroup_absent` | Yes (⚠ see note) |
 | `vc-ntp/` | `vcf_vcenter_appliances.ntp_servers` | Yes |
+| `fleet-lcm-upgrade/` | `vcf_fleet_lcm.ready_validated` / `plan_configured` / `upgrade_applied` / `reported`. Sends `vcf/fleet-lcm-upgrade/...` progress events to the master and returns the task errors on failure | **Partial — `connection.host` (Fleet Lifecycle FQDN), `connection.ops_host` and `connection.password` need real values** |
+| `mgmt-components-upgrade/` | `vcf_mgmt_components_upgrade.ready_validated` / `plan_configured`, then one SLS per component in the mandatory order (`sddc-lcm`, `vcf-ops`, `vsp`, `vcfa`, `vcf-networks`, `salt-raas`, `salt-master`, `vodap`, `ops-logs`, `telemetry`, `identity-broker`, `fleet-depot`), each running `component_validated` / `component_prechecked` / `component_upgraded` / `component_reported`; then `reported`. Run one component alone with `state.apply mgmt-components-upgrade.<slug>`; re-running resumes from the component that failed. Sends `vcf/mgmt-upgrade/...` progress events to the master and returns the precheck/upgrade errors on failure | **Partial — `connection.host` (Fleet Lifecycle FQDN), `connection.ops_host` and `connection.password` need real values** |
 | `ops-patch/` | `vcf_ops_patch.cluster_health_validated` / `pak_downloaded` / `pak_installed` / `upgrade_monitored` / `cluster_online_verified` / `reported` | **Partial — `connection.password` and `pak.source` need real values** |
 | `vc-patch/` | `vcf_vc_patch.repository_configured` / `update_prepared` / `update_installed` | **Partial — `sso_password` has no default** |
 | `vc-shell/` | `vcf_vcenter_shell.shell_access` | Yes |

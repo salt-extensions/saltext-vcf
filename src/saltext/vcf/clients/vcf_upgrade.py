@@ -1,5 +1,6 @@
 """SDDC Manager upgrade API payloads, discovery, prechecks and monitoring."""
 
+import ipaddress
 import logging
 import re
 import time
@@ -26,7 +27,9 @@ FAIL_UPGRADE = {
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
 
 
-COMPONENTS = {"SDDC_MANAGER", "NSX_T_MANAGER", "VCENTER", "HOST"}
+COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
+# NSX_EDGE is a sequence/user-facing component; SDDC Manager upgrades it through the NSX bundle.
+API_COMPONENT = {"NSX_EDGE": "NSX_T_MANAGER"}
 
 
 def _version(value):
@@ -65,6 +68,28 @@ def _component(value):
     return value
 
 
+def _api_component(value):
+    value = _component(value)
+    return API_COMPONENT.get(value, value)
+
+
+def _bundle_types(bundle):
+    """Component types of a bundle; also accepts ``softwareType`` and the bundle-level type."""
+    types = {c.get("type") or c.get("softwareType") for c in bundle.get("components", [])}
+    return types | {bundle.get("bundleType")}
+
+
+def _upgrade_bundle_includes(bundle, component_type):
+    if component_type == "HCX":
+        # The depot may publish HCX installation and upgrade packages for the same build.
+        return any(
+            (component.get("type") or component.get("softwareType")) == "HCX"
+            and component.get("imageType") == "PATCH"
+            for component in bundle.get("components", [])
+        )
+    return component_type in _bundle_types(bundle)
+
+
 def _id(value, name):
     if not value or not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(value)):
         raise CommandExecutionError(f"A valid {name} is required")
@@ -95,7 +120,7 @@ class VcfUpgradeProvider:
         current_version=None,
         min_bump="MAJOR_OR_MINOR",
     ):
-        component_type = _component(component_type)
+        component_type = _api_component(component_type)
         if min_bump not in {"MAJOR_OR_MINOR", "ANY"}:
             raise CommandExecutionError("min_bump must be MAJOR_OR_MINOR or ANY")
         if not domain_id:
@@ -129,11 +154,11 @@ class VcfUpgradeProvider:
         )
 
     def list_bundle_builds(self, release_version, component_type="SDDC_MANAGER"):
-        component_type = _component(component_type)
+        component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = {}
         for b in bundles:
-            if component_type not in [c.get("type") for c in b.get("components", [])]:
+            if not _upgrade_bundle_includes(b, component_type):
                 continue
             if not _version_match(release_version, b.get("version")):
                 continue
@@ -182,11 +207,11 @@ class VcfUpgradeProvider:
         return info
 
     def find_bundle(self, component_type, target_version=None, status=None):
-        component_type = _component(component_type)
+        component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = []
         for b in bundles:
-            if component_type not in [c.get("type") for c in b.get("components", [])]:
+            if not _upgrade_bundle_includes(b, component_type):
                 continue
             if not _version_match(target_version, b.get("version")):
                 continue
@@ -206,6 +231,22 @@ class VcfUpgradeProvider:
             if b.get("downloadStatus") == "SUCCESSFUL":
                 return b
         return matches[0] if matches else None
+
+    def latest_bundle(self, component_type):
+        """Return the newest bundle of a component in the depot, or ``None``."""
+        component_type = _api_component(component_type)
+        best, best_key = None, None
+        for b in self.client.elements("/v1/bundles"):
+            if not _upgrade_bundle_includes(b, component_type):
+                continue
+            try:
+                parts, build = _version(b.get("version"))
+            except CommandExecutionError:
+                continue  # a bundle with a non-release version cannot be ranked
+            key = (parts, int(build) if str(build).isdigit() else 0)
+            if best is None or key > best_key:
+                best, best_key = b, key
+        return best
 
     def ensure_bundle_download(self, component_type, target_version=None):
         existing = self.find_bundle(component_type, target_version, "SUCCESSFUL")
@@ -282,11 +323,101 @@ class VcfUpgradeProvider:
             "releasedDate": b.get("releasedDate"),
         }
 
+    def _completed_edge_upgrade(self, domain_id, bundle_id):
+        upgrades = self.client.elements(
+            "/v1/upgrades", {"domainId": domain_id, "bundleId": bundle_id}
+        )
+        for upgrade in upgrades:
+            upgrade_id = upgrade.get("id")
+            if not upgrade_id:
+                continue
+            if upgrade.get("bundleId") not in (None, bundle_id):
+                continue
+            status = upgrade.get("status")
+            if status is not None and status not in SUCCESS_UPGRADE:
+                continue
+            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
+            if not all(
+                (
+                    upgrade.get("bundleId"),
+                    upgrade.get("status"),
+                    upgrade.get("resourceUpgradeSpecs"),
+                    nsx.get("nsxtUpgradeOptions"),
+                )
+            ):
+                upgrade = self.upgrade_status(upgrade_id)
+            if upgrade.get("bundleId") != bundle_id or upgrade.get("status") not in SUCCESS_UPGRADE:
+                continue
+            if upgrade.get("resourceType") not in (None, "DOMAIN"):
+                continue
+            resources = upgrade.get("resourceUpgradeSpecs") or []
+            # The list is already filtered by domain. Check the explicit scope when present.
+            if resources and not any(
+                spec.get("resourceId") == domain_id
+                and (spec.get("type") or upgrade.get("resourceType")) in (None, "DOMAIN")
+                for spec in resources
+            ):
+                continue
+            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
+            options = nsx.get("nsxtUpgradeOptions") or {}
+            if (
+                options.get("isDatapathApplianceUpgrade") is True
+                and options.get("isEdgeOnlyUpgrade") is not True
+                and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+            ):
+                return upgrade_id
+        return None
+
+    def inapplicable_reason(
+        self, component_type, domain_id, target_version, cluster_id=None, *, bundle_id=None
+    ):
+        """Return why a component needs no upgrade, or ``None`` when it should run.
+
+        A component is skipped when it is not part of the domain (no HCX, NSX, or vCenter,
+        or an unknown cluster) or its inventory already reports the bundle's target version.
+        """
+        ctype = _component(component_type)
+        domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        if ctype == "HCX":
+            return None if domain.get("hcxManagers") else "HCX is not deployed in the domain"
+        if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
+            "id"
+        ):
+            return "NSX is not deployed in the domain"
+        if ctype == "VCENTER" and not domain.get("vcenters"):
+            return "the domain has no vCenter"
+        if ctype == "HOST":
+            try:
+                cluster = self.client.get(f"/v1/clusters/{_id(cluster_id, 'cluster_id')}")
+            except SddcHttpError as exc:
+                if exc.status_code == 404:
+                    return f"cluster {cluster_id} does not exist"
+                raise
+            if (cluster.get("domain") or {}).get("id") != domain_id:
+                return f"cluster {cluster_id} is not in the domain"
+        if not bundle_id:
+            bundle = self.find_bundle(ctype, target_version)
+            if not bundle:
+                return None
+            bundle_id = bundle["id"]
+        if ctype == "NSX_EDGE":
+            upgrade_id = self._completed_edge_upgrade(domain_id, bundle_id)
+            if upgrade_id:
+                return f"NSX datapath upgrade {upgrade_id} already completed for {target_version}"
+            return None
+        try:
+            health = self.validate_post_upgrade(
+                domain_id, ctype, target_version, bundle_id=bundle_id, cluster_id=cluster_id
+            )
+        except CommandExecutionError:
+            return None
+        return f"already at {health.get('expectedVersion')}" if health.get("healthy") else None
+
     def _nsxt_fqdn(self, domain_id):
         d = self.client.get(f"/v1/domains/{domain_id}")
         return (d.get("nsxtCluster") or {}).get("vipFqdn")
 
-    def build_upgrade_payload(
+    def build_upgrade_payload(  # pylint: disable=too-many-locals
         self,
         domain_id,
         bundle_id,
@@ -306,6 +437,9 @@ class VcfUpgradeProvider:
         vcenter_appliance_size="MEDIUM",
         vcenter_appliance_storage_size="REGULAR",
         vcenter_network_mode="AUTOMATIC",
+        vcenter_temporary_ip=None,
+        vcenter_temporary_subnet_mask=None,
+        vcenter_temporary_gateway=None,
         parallel_upgrade=True,
         esx_enable_quickboot=True,
         esx_enable_quick_patch=True,
@@ -317,7 +451,13 @@ class VcfUpgradeProvider:
         esx_upgrade_failure_retry_delay=300,
         esx_quick_patch_mode="AUTO",
     ):
-        component_type = _component(component_type)
+        if _component(component_type) == "NSX_EDGE":
+            # Datapath (Edge) phase only. VCF 9.0+ rejects isEdgeOnlyUpgrade=true, so the
+            # management plane is skipped via isMpUpgrade=false instead.
+            nsx_mp_upgrade = False
+            nsx_datapath_appliance_upgrade = True
+            nsx_edge_only_upgrade = False
+        component_type = _api_component(component_type)
         _id(domain_id, "domain_id")
         _id(bundle_id, "bundle_id")
         if not target_version:
@@ -348,8 +488,29 @@ class VcfUpgradeProvider:
         if component_type == "VCENTER":
             if vcenter_upgrade_mechanism not in {"InPlace", "ReducedDowntimeMigration"}:
                 raise CommandExecutionError("Unsupported vcenter_upgrade_mechanism")
-            if vcenter_network_mode != "AUTOMATIC":
-                raise CommandExecutionError("Only AUTOMATIC temporary networking is supported")
+            vcenter_network_mode = str(vcenter_network_mode).upper()
+            if vcenter_network_mode not in {"AUTOMATIC", "STATIC"}:
+                raise CommandExecutionError(
+                    "vcenter_network_mode must be AUTOMATIC (DHCP) or STATIC"
+                )
+            static_fields = {
+                "vcenter_temporary_ip": vcenter_temporary_ip,
+                "vcenter_temporary_subnet_mask": vcenter_temporary_subnet_mask,
+                "vcenter_temporary_gateway": vcenter_temporary_gateway,
+            }
+            if vcenter_network_mode == "STATIC":
+                missing = [k for k, val in static_fields.items() if not val]
+                if missing:
+                    raise CommandExecutionError(f"STATIC temporary networking requires {missing}")
+                for key, val in static_fields.items():
+                    try:
+                        ipaddress.IPv4Address(str(val))
+                    except ValueError as exc:
+                        raise CommandExecutionError(f"{key} is not a valid IPv4 address") from exc
+            elif any(static_fields.values()):
+                raise CommandExecutionError(
+                    "vcenter_temporary_* addresses require vcenter_network_mode=STATIC"
+                )
         if component_type == "NSX_T_MANAGER" and not (
             boolean(nsx_mp_upgrade) or boolean(nsx_datapath_appliance_upgrade)
         ):
@@ -421,6 +582,14 @@ class VcfUpgradeProvider:
                     "storageSize": vcenter_appliance_storage_size,
                 }
                 v["temporaryNetwork"] = {"networkMode": vcenter_network_mode}
+                if vcenter_network_mode == "STATIC":
+                    v["temporaryNetwork"].update(
+                        {
+                            "ipAddress": vcenter_temporary_ip,
+                            "subnetMask": vcenter_temporary_subnet_mask,
+                            "gateway": vcenter_temporary_gateway,
+                        }
+                    )
             payload["vcenterUpgradeUserInputSpecs"] = [v]
 
         return payload
@@ -486,10 +655,33 @@ class VcfUpgradeProvider:
     def upgrade_status(self, upgrade_id):
         return self.client.get(f"/v1/upgrades/{_id(upgrade_id, 'upgrade_id')}")
 
+    def import_host_personality(self, image_name, vcenter_id, cluster_id):
+        """Import the cluster's committed vLCM image and return its personality ID."""
+        path = "/v1/personalities"
+        task = self.client.post(
+            path,
+            {
+                "name": image_name,
+                "uploadMode": "REFERRED",
+                "uploadSpecReferredMode": {"vCenterId": vcenter_id, "clusterId": cluster_id},
+            },
+        )
+        self.client.wait_task(_id(task.get("id"), "personality import task ID"), 900, 10)
+        personalities = self.client.elements(path, {"personalityName": image_name})
+        matches = [
+            row["personalityId"]
+            for row in personalities
+            if row.get("personalityName") == image_name and row.get("personalityId")
+        ]
+        if len(matches) != 1:
+            raise CommandExecutionError(f"Expected one imported personality named {image_name}")
+        return _id(matches[0], "personality_id")
+
     def _component_to_version(self, bundle_id, component_type):
+        component_type = _api_component(component_type)
         b = self.client.get(f"/v1/bundles/{_id(bundle_id, 'bundle_id')}")
         for c in b.get("components", []):
-            if c.get("type") == component_type:
+            if component_type in {c.get("type"), c.get("softwareType")}:
                 if c.get("toVersion"):
                     return c["toVersion"]
         raise CommandExecutionError(
@@ -497,8 +689,21 @@ class VcfUpgradeProvider:
         )
 
     def _precheck_resource_id(self, domain_id, component_type):
-        if component_type == "HOST":
+        if component_type in {"HOST", "HCX"}:
             return None
+        if component_type == "SDDC_MANAGER":
+            managers = [
+                x
+                for x in self.client.elements("/v1/sddc-managers")
+                if (x.get("domain") or {}).get("id") == domain_id
+            ]
+            rid = managers[0].get("fqdn") if managers else None
+            if not rid:
+                raise CommandExecutionError(
+                    f"Unable to resolve check-set resourceId for {component_type} "
+                    f"in domain {domain_id}"
+                )
+            return rid
         d = self.client.get(f"/v1/domains/{domain_id}")
         if component_type == "NSX_T_MANAGER":
             rid = (d.get("nsxtCluster") or {}).get("vipFqdn")
@@ -516,12 +721,7 @@ class VcfUpgradeProvider:
         return rid
 
     def start_precheck(self, upgrade_id, domain_id, bundle_id, component_type):
-        component_type = _component(component_type)
-        if component_type == "SDDC_MANAGER":
-            return {
-                "skipped": True,
-                "reason": "SDDC_MANAGER upgrade is created with draftMode=false and self-starts",
-            }
+        component_type = _api_component(component_type)
         to_version = self._component_to_version(bundle_id, component_type)
         entry = {"resourceType": component_type, "resourceTargetVersion": to_version}
         rid = self._precheck_resource_id(domain_id, component_type)
@@ -538,6 +738,11 @@ class VcfUpgradeProvider:
         resources = q.get("resources") or []
         if not query_id or not resources:
             raise CommandExecutionError("Check-set query did not resolve target state")
+        if component_type == "SDDC_MANAGER":
+            # The query can also return the domain's compatibility check.
+            resources = [r for r in resources if r.get("resourceType") == component_type]
+            if not resources:
+                raise CommandExecutionError("Check-set query returned no SDDC Manager resource")
         trigger_resources = []
         for resource in resources:
             checks = [
@@ -545,22 +750,31 @@ class VcfUpgradeProvider:
                 for c in resource.get("checkSets", [])
                 if c.get("checkSetId")
             ]
-            if not resource.get("resourceId") or not checks:
-                raise CommandExecutionError(
-                    "Check-set query returned no selectable checks for a resource"
-                )
+            if not resource.get("resourceId"):
+                raise CommandExecutionError("Check-set query returned a resource without an id")
             selected = {
                 k: resource[k]
                 for k in ("resourceName", "resourceId", "resourceType", "domain")
                 if k in resource
             }
-            selected["checkSets"] = checks
+            if checks:
+                selected["checkSets"] = checks
+            elif component_type == "SDDC_MANAGER":
+                # Match the UI selection when the appliance has no check-set IDs.
+                selected["checkSets"] = [{}]
             trigger_resources.append(selected)
-        metadata = {"targetVersion": to_version}
+        target_release = to_version
+        if component_type == "SDDC_MANAGER":
+            # LCM looks up the VCF release in the manifest using this field.
+            release_parts, _ = _version(to_version)
+            target_release = ".".join(map(str, release_parts))
+        metadata = {"targetVersion": target_release}
         payload = {"queryId": query_id, "resources": trigger_resources, "metadata": metadata}
-        if component_type == "HOST":
+        # SDDC Manager upgrades cannot be drafted, so their precheck runs before any
+        # upgrade exists and there is no upgradeId to attach.
+        if upgrade_id and component_type == "HOST":
             metadata["upgradeId"] = upgrade_id
-        else:
+        elif upgrade_id:
             payload["contextVariables"] = {"upgradeId": upgrade_id}
         run = self.client.post("/v1/system/check-sets", payload)
         check_set_id = run.get("id")
@@ -579,14 +793,20 @@ class VcfUpgradeProvider:
             return
         ctx = node.get("context") or {}
         if node.get("errorCode"):
-            out.append(
-                {
-                    "severity": "ERROR",
-                    "resource": resource_hint,
-                    "validationName": ctx.get("validationName"),
-                    "message": node.get("message"),
-                }
-            )
+            # Successful runs also carry an errorCode (e.g. ``...info``) with INFO severity.
+            # A missing or unknown severity is treated as an error.
+            severity = str(ctx.get("severity") or "ERROR").upper()
+            if severity not in {"INFO", "WARNING"}:
+                severity = "ERROR"
+            if severity != "INFO":
+                out.append(
+                    {
+                        "severity": severity,
+                        "resource": resource_hint,
+                        "validationName": ctx.get("validationName"),
+                        "message": node.get("message"),
+                    }
+                )
         notes = node.get("notifications")
         if notes:
             for n in notes:
@@ -614,7 +834,7 @@ class VcfUpgradeProvider:
         issues = []
         if vr is not None:
             self._flatten_issues(vr, issues)
-        failed = status in FAIL_UPGRADE or bool((vr or {}).get("errorCode"))
+        failed = status in FAIL_UPGRADE
         failed = failed or any(i.get("severity") == "ERROR" for i in issues)
         failed = failed or any(
             (x.get("criticalGapsCount") or 0) > 0 or (x.get("errorValidationsCount") or 0) > 0
@@ -652,18 +872,33 @@ class VcfUpgradeProvider:
             )
             if last.get("isFinished"):
                 if last.get("failed") and fail_on_error:
-                    raise CommandExecutionError(
-                        f"VCF precheck {check_set_id} failed; inspect get_precheck_status for details"
-                    )
+                    names = [
+                        i["validationName"]
+                        for i in last.get("issues") or []
+                        if i.get("validationName")
+                    ]
+                    detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
+                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
                 return last
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for VCF precheck {check_set_id}")
 
     def validate_post_upgrade(
-        self, domain_id, component_type, target_version=None, bundle_id=None, cluster_id=None
+        self,
+        domain_id,
+        component_type,
+        target_version=None,
+        bundle_id=None,
+        cluster_id=None,
+        check_version=True,
     ):
-        """Verify inventory versions against the bundle's component target, not its VCF release."""
-        component_type = _component(component_type)
+        """Verify inventory versions against the bundle's component target, not its VCF release.
+
+        ``check_version=False`` skips only the version comparison, for an NSX management-plane-only
+        upgrade: SDDC Manager's NSX cluster version is the system version, which NSX moves only at
+        its final ``FINALIZE_UPGRADE`` step.
+        """
+        component_type = _api_component(component_type)
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
         expected = (
             self._component_to_version(bundle_id, component_type) if bundle_id else target_version
@@ -676,6 +911,10 @@ class VcfUpgradeProvider:
                 for x in self.client.elements("/v1/sddc-managers")
                 if (x.get("domain") or {}).get("id") == domain_id
             ]
+        elif component_type == "HCX":
+            # No SDDC Manager inventory endpoint is known for HCX: check only domain health.
+            items = [domain]
+            check_version = False
         elif component_type == "NSX_T_MANAGER":
             rid = _id((domain.get("nsxtCluster") or {}).get("id"), "NSX cluster id")
             items = [self.client.get(f"/v1/nsxt-clusters/{rid}")]
@@ -695,10 +934,15 @@ class VcfUpgradeProvider:
         versions = [
             x.get("esxiVersion") if component_type == "HOST" else x.get("version") for x in items
         ]
-        healthy = bool(items) and all(v and _version_match(expected, v) for v in versions)
+        healthy = bool(items)
+        if check_version:
+            healthy = healthy and all(v and _version_match(expected, v) for v in versions)
         healthy = healthy and str(domain.get("status", "")).upper() == "ACTIVE"
         if component_type == "NSX_T_MANAGER":
-            healthy = healthy and all(x.get("status") == "STABLE" for x in items)
+            # SDDC Manager reports ACTIVE for a healthy NSX cluster; older builds said STABLE.
+            healthy = healthy and all(
+                str(x.get("status", "")).upper() in {"ACTIVE", "STABLE"} for x in items
+            )
         if component_type == "HOST":
             healthy = healthy and cluster.get("status") == "ACTIVE"
             healthy = healthy and all(x.get("configurationStatus") == "ACTIVE" for x in items)
@@ -709,6 +953,7 @@ class VcfUpgradeProvider:
             "domainStatus": domain.get("status"),
             "componentVersions": versions,
             "expectedVersion": expected,
+            "versionChecked": bool(check_version),
         }
 
     def wait_upgrade(self, upgrade_id, timeout=43200, interval=60, tolerate_unreachable=True):

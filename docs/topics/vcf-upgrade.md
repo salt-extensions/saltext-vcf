@@ -38,8 +38,11 @@ saltext.vcf:
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
 under the common `saltext.vcf:vcf_upgrade` key. The checkpoint defaults to
-`<Salt cachedir>/vcf-upgrade.json`; use one shared checkpoint for concurrent
-calls concerning the same upgrade. Do not mix standalone and ported workers.
+`<Salt cachedir>/<host>-<component_type>-<target_build>.json`. The host comes from the SDDC Manager
+connection. When no target is provided, the filename uses the bundle version selected from the depot.
+An automatically named sequence joins its component types with `_` and its distinct resolved
+builds with `+`. Use one shared checkpoint for concurrent calls concerning the same upgrade.
+Do not mix standalone and ported workers.
 
 ## Discover, preview, and execute
 
@@ -61,8 +64,10 @@ still needs API access and valid configuration; it does not run actual prechecks
 
 SDDC Manager creation uses `draftMode=false` and commits execution timing
 immediately. Calling `create_upgrade` or its state for SDDC Manager can start
-the upgrade. NSX, vCenter, and HOST use drafts, check-set selection and polling,
-then execution. `execute_upgrade` is an explicit low-level commit operation;
+the upgrade, so `upgraded`/`sequence_completed` run and enforce the check-set
+precheck *before* creating it; a failed precheck blocks creation, and a rerun
+starts a fresh precheck. NSX, vCenter, and HOST use drafts, check-set selection
+and polling, then execution. `execute_upgrade` is an explicit low-level commit operation;
 use `upgraded`/`sequence_completed` to enforce the automatic precheck workflow.
 
 ## Explicit component sequencing
@@ -92,10 +97,9 @@ saltext.vcf:
             personality_id: REPLACE_IMPORTED_PERSONALITY_UUID
 ```
 
-The NSX defaults perform an MP-only upgrade, following the supplied capture;
-this does not establish that the NSX datapath has been upgraded. HOST requires
-an already imported, compatible personality. Personality import remains a
-separate prerequisite. vCenter temporary networking supports `AUTOMATIC` only.
+The NSX defaults perform an MP-only upgrade, following the supplied capture.
+When invoking `sequence_completed` directly, HOST requires an already imported,
+compatible personality. For `ReducedDowntimeMigration`, vCenter temporary networking is `AUTOMATIC` (DHCP, the default) or `STATIC`; `STATIC` requires `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway` in `options`.
 Component options are passed in the `options` dictionary, not as connection
 keywords.
 
@@ -104,8 +108,16 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle test=tr
 salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 ```
 
-With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` provides
-the same single/sequence dispatch. `schedule_for_later` requires a timestamp;
+With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
+component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
+each with its own checkpoint. The SLS skips unconfigured components, components without
+a matching upgrade bundle, components absent from the domain and components already at
+the target. A rerun resumes where the last run stopped. The
+HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
+specifies `esx_version`. It imports the image before creating the upgrade draft. See the
+[formula configuration](../../vcf-infra/vcf-upgrade/README.md#esxi-image-configuration).
+
+`schedule_for_later` requires a timestamp;
 monitoring remains bounded by `upgrade_timeout_seconds`, so a distant schedule
 can time out locally without cancelling the remote upgrade.
 
