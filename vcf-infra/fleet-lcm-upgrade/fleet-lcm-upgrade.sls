@@ -2,6 +2,15 @@
 {% set conn = cfg.connection %}
 {% set up = cfg.upgrade %}
 
+fleet-lcm-depot-synced:
+  vcf_fleet_lcm.depot_synced:
+    - host: {{ conn.host | tojson }}
+    - ops_host: {{ conn.ops_host | tojson }}
+    - username: {{ conn.username | tojson }}
+    - password: {{ conn.password | tojson }}
+    - verify_ssl: {{ conn.verify_ssl | tojson }}
+    - poll_interval_seconds: {{ up.poll_interval_seconds }}
+
 fleet-lcm-ready:
   vcf_fleet_lcm.ready_validated:
     - host: {{ conn.host }}
@@ -13,6 +22,8 @@ fleet-lcm-ready:
     {% if up.target_version %}
     - target_version: {{ up.target_version }}
     {% endif %}
+    - require:
+      - vcf_fleet_lcm: fleet-lcm-depot-synced
 
 fleet-lcm-plan-configured:
   vcf_fleet_lcm.plan_configured:
