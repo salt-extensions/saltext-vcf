@@ -86,8 +86,10 @@ when `checkpoint_file` is set. Per component, the run:
 - skips a component that is absent from the domain, including HCX, NSX (`NSX_T_MANAGER`,
   `NSX_EDGE`), vCenter, or an unknown cluster (`HOST`);
 - skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
-  `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed. `HCX`
-  and `NSX_EDGE` have no inventory version, so a rerun relies on the checkpoint;
+  `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed;
+- skips `NSX_EDGE` when SDDC Manager upgrade history confirms a completed domain-wide NSX
+  datapath upgrade for the selected bundle, even from another minion. HCX reruns rely on
+  their checkpoint;
 - resumes an interrupted component from its checkpoint, and only verifies a finished one.
 
 A skipped component never blocks the next one: the run moves on in the fixed order.
