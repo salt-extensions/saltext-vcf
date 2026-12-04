@@ -304,7 +304,7 @@ def test_hcx_uses_patch_bundle_not_install(provider):
     def bundle(bundle_id, image_type, status):
         return {
             "id": bundle_id,
-            "version": "9.2.0-25892579",
+            "version": "9.2.0-12345678",
             "downloadStatus": status,
             "components": [
                 {"type": "HCX", "imageType": image_type, "toVersion": "9.2.0.0.25892579"}
@@ -315,8 +315,8 @@ def test_hcx_uses_patch_bundle_not_install(provider):
         bundle("patch", "PATCH", "PENDING"),
         bundle("install", "INSTALL", "SUCCESSFUL"),
     ]
-    assert provider.find_bundle("HCX", "9.2.0-25892579")["id"] == "patch"
-    assert provider.find_bundle("HCX", "9.2.0-25892579", "SUCCESSFUL") is None
+    assert provider.find_bundle("HCX", "9.2.0-12345678")["id"] == "patch"
+    assert provider.find_bundle("HCX", "9.2.0-12345678", "SUCCESSFUL") is None
 
 
 def test_nsx_edge_payload_is_edge_only(provider):
@@ -1896,8 +1896,8 @@ def test_default_checkpoint_name_uses_host_component_and_target(monkeypatch):
     provider = Mock()
     provider.client.base_url = "https://sddc.example.test:8243"
     monkeypatch.setattr(execution, "_provider", lambda **kw: provider)
-    orch = execution._orch(None, "VCENTER", "9.1.2-25930306")
-    assert orch.checkpoint_file == "/cache/sddc.example.test-VCENTER-9.1.2-25930306.json"
+    orch = execution._orch(None, "VCENTER", "9.1.2-12345678")
+    assert orch.checkpoint_file == "/cache/sddc.example.test-VCENTER-9.1.2-12345678.json"
     # An explicit file, or one from the pillar, still wins.
     assert execution._orch("/x.json", "VCENTER", "1").checkpoint_file == "/x.json"
     opts["pillar"] = {"saltext.vcf": {"vcf_upgrade": {"checkpoint_file": "/p.json"}}}

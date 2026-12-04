@@ -5,7 +5,7 @@ import pytest
 from saltext.vcf.clients import ops_patch_provider as mod
 from saltext.vcf.clients.ops_patch_provider import OpsPatchProvider
 
-PAK = "vRealizeOperationsManagerEnterprise-912025885555"
+PAK = "vRealizeOperationsManagerEnterprise-912012345678"
 PATH = f"/casa/upgrade/cluster/pak/{PAK}/status"
 
 

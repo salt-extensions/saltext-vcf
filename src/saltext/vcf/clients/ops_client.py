@@ -49,7 +49,7 @@ class OpsClient:
         password,
         protocol="https",
         port=443,
-        verify_ssl=False,
+        verify_ssl=True,
         timeout=300,
         logger=None,
     ):

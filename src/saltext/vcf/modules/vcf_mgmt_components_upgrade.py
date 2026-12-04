@@ -53,7 +53,7 @@ def _client(
         ops_host=ops_host,
         username=username or cfg.get("username") or "admin",
         password=password or cfg.get("password"),
-        verify_ssl=as_bool(cfg.get("verify_ssl") if verify_ssl is None else verify_ssl, False),
+        verify_ssl=as_bool(cfg.get("verify_ssl") if verify_ssl is None else verify_ssl, True),
         timeout=as_int(timeout or cfg.get("timeout"), 300),
         logger=log,
     )

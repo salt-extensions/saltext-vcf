@@ -90,9 +90,13 @@ sed -i 's/^domain_id:.*/domain_id: null/' /srv/salt/vcf-upgrade/defaults.yaml
 
 The SDDC Manager connection is passed as pillar:
 
+Do not put the password in the job or command line. `vault_path` makes the formula read the
+password from Vault (`salt['vault.read_secret']`); a password from an encrypted pillar works too.
+Leave `verify_ssl` true unless the appliance uses a certificate your minion does not trust.
+
 ```json
 {"saltext.vcf": {"sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local",
-                                  "password": "<pw>", "verify_ssl": false}}}
+                                  "vault_path": "<vault-secret-path>", "verify_ssl": true}}}
 ```
 
 - Use `"verify_ssl": true` with a trusted CA outside a lab.
@@ -104,9 +108,10 @@ The SDDC Manager connection is passed as pillar:
 ## 6. Find the exact bundle build
 
 `target_build` must match the catalog exactly, as `<release>-<build>`. A build number belongs to one
-release, so `9.2.0-25874375` does not exist if the catalog lists `9.1.2-25874375`.
+release, so `9.2.0-12345678` does not exist if the catalog lists `9.1.2-12345678`.
 
 ```bash
+# read -rs SDDC_PASSWORD   (type it; do not put it in shell history)
 TOKEN=$(curl -sk --noproxy '*' -X POST https://<sddc-manager>/v1/tokens -H 'Content-Type: application/json' \
   -d '{"username":"administrator@vsphere.local","password":"<pw>"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])')
 
@@ -130,7 +135,7 @@ does not run the real prechecks. Drop `test=True` for the real run.
 ```bash
 salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
   "saltext.vcf": {
-    "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "password": "<pw>", "verify_ssl": false},
+    "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "vault_path": "<vault-secret-path>", "verify_ssl": true},
     "vcf_upgrade": {
       "depot": {"type": "online"},
       "component_type": "<COMPONENT>",
@@ -158,7 +163,7 @@ whatever order you list. Only the components you list run.
 ```bash
 salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
   "saltext.vcf": {
-    "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "password": "<pw>", "verify_ssl": false},
+    "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "vault_path": "<vault-secret-path>", "verify_ssl": true},
     "vcf_upgrade": {
       "depot": {"type": "online"},
       "sequence": [
@@ -213,95 +218,10 @@ remote upgrade IDs.
 
 An SDDC Manager upgrade restarts SDDC Manager, so the API is unreachable for a while. The state keeps
 polling and tolerates that, for up to the upgrade timeout (12 hours by default;
-`lifecycle: {upgrade_timeout_seconds: ...}`). Run it from RaaS (section 10) or the master with `--async` if you
+`lifecycle: {upgrade_timeout_seconds: ...}`). Run it from the master with `--async` if you
 do not want a terminal tied up. Check progress with `GET /v1/upgrades` or the SDDC Manager UI.
 
-## 10. Running the job from the RaaS UI
-
-The same state can run as a RaaS job instead of `salt-call` on Ops. RaaS sends `state.apply` to the Ops
-minion through the Salt master, so the formula is served from the master's file server, not from
-`/srv/salt` on Ops. The wheel (section 3) still has to be installed on the Ops minion. Menu names
-below follow the usual RaaS layout and can differ between versions.
-
-### 10.1 Put the formula in the RaaS file server
-
-In the RaaS UI open the file server for the `base` environment and upload the contents of
-`vcf-infra/vcf-upgrade/` using the same relative paths. The installed wheel provides the
-host image workflow.
-
-```
-vcf-upgrade/                   # component SLS files, shared templates and defaults
-```
-
-The SLS imports `vcf-upgrade/map.jinja`, so the folder name must match. Update these files in RaaS
-whenever the formula changes in the repo. The minion's log shows what it fetched, for example
-`Fetching file from saltenv 'base', ** done ** 'vcf-upgrade/vcf-upgrade.sls'`.
-
-### 10.2 Create the job
-
-Create a job (or an ad-hoc run) with these fields:
-
-| Field | Value |
-|---|---|
-| Name | for example `sddc-upgrade-dryrun` |
-| Targets | the Ops minion, by minion ID (a compound target such as `L@<minion-id>` works too) |
-| Function | `state.apply` |
-| Arguments (`mods`) | `vcf-upgrade.vcf-upgrade` |
-| Keyword argument `test` | `True` for a dry run. Leave it out, or `False`, for a real run. |
-| Keyword argument `pillar` | the JSON below |
-| Environment | `base` |
-
-`pillar` is one JSON object, the same one used with `salt-call` in section 7:
-
-```json
-{"saltext.vcf": {
-  "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "password": "<pw>", "verify_ssl": false},
-  "vcf_upgrade": {
-    "depot": {"type": "online"},
-    "component_type": "SDDC_MANAGER",
-    "target_build": "<release>-<build>",
-    "checkpoint_file": "/var/cache/salt/minion/vcf-upgrade-sddc.json"
-  }
-}}
-```
-
-For several components, replace `component_type` and `target_build` with the `sequence` list from section 7.
-It still runs in the fixed order SDDC_MANAGER, NSX_T_MANAGER, VCENTER, HOST.
-
-Equivalent command from a master shell:
-
-```bash
-salt '<minion-id>' state.apply vcf-upgrade.vcf-upgrade test=True pillar='{...same JSON...}'
-```
-
-### 10.3 Run it safely
-
-- **Save the dry run and the real run as two separate jobs.** The saved job record decides whether `test` is
-  set. A real job with no `test` argument starts an actual upgrade, which is easy to miss when reusing a job.
-- Run the dry run first, read its result, then run the real job. Take the snapshot or backup first.
-- Check the job's arguments in the run history before you start it: `test` must be present for a dry run.
-
-### 10.4 Watch the result and stop a job
-
-- Open the job's run in the RaaS activity page. A long upgrade shows as running until the state ends,
-  and the result appears then. The minion log (`/var/log/salt/minion` or the appliance's own log) shows
-  progress lines such as `VCF upgrade <id> status=INPROGRESS`.
-- From the master: `salt-run jobs.active`, and `salt-run jobs.lookup_jid <jid>` for a finished job.
-- Stopping the Salt job does not stop the upgrade on SDDC Manager. It only ends the polling:
-  ```bash
-  salt '<minion-id>' saltutil.kill_job <jid>
-  ```
-  The checkpoint keeps the remote upgrade ID, so a later run with the same inputs resumes it.
-- While SDDC Manager restarts during its own upgrade, the log shows `VCF status temporarily unreachable`.
-  That is expected. It keeps polling up to the upgrade timeout (section 9).
-
-### 10.5 Credentials
-
-The job record stores the `pillar` argument and the run output, so the SDDC Manager password is visible
-to anyone who can read the job. Prefer RaaS pillar for the `saltext.vcf:sddc_manager` block, targeted at
-the Ops minion, and pass only `vcf_upgrade` (depot, targets, sequence) in the job.
-
-## 11. Troubleshooting
+## 10. Troubleshooting
 
 | Message | Likely cause | Fix |
 |---|---|---|
