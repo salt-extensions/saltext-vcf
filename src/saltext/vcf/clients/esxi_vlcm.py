@@ -27,6 +27,7 @@ import requests
 from saltext.vcf.utils import vcenter
 
 _DEPOTS = "/api/esx/settings/depots"
+_DEPOT_BASE_IMAGES = "/api/esx/settings/depot-content/base-images"
 _CLUSTER = "/api/esx/settings/clusters/{cluster}"
 
 
@@ -47,6 +48,11 @@ def _compact(body):
 def online_depot_list(opts, profile=None):
     """Return the list of configured online depots."""
     return vcenter.api_get(opts, f"{_DEPOTS}/online", profile=profile)
+
+
+def depot_base_images(opts, profile=None):
+    """Return the base images available from vCenter's synced and imported depots."""
+    return vcenter.api_get(opts, _DEPOT_BASE_IMAGES, profile=profile)
 
 
 def online_depot_create(opts, body, profile=None):

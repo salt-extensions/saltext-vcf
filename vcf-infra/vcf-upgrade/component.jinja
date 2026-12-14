@@ -1,0 +1,158 @@
+{#- Emits one VCF component as separate steps: [image for HOST] -> validate -> precheck -> upgrade -> report.
+
+- vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
+      previous component, so each component SLS also runs alone.
+- Not configured in pillar: only a no-op "not configured" state is emitted.
+- vcf-upgrade-<slug>[-<cluster>]-<step>, per configured entry (one per HOST cluster; a
+      cluster starts after the previous cluster's report):
+        validate  no changes: target, bundle and applicability (absent / already at target
+                  components are skipped by every step)
+        precheck  bundle download, draft and prechecks; never starts the upgrade
+        upgrade   executes the upgrade and waits for it to finish
+        report    verifies the target version in the inventory
+      Each step resumes from the component's own checkpoint file, so a run shows which
+      component and step failed and a rerun continues from there.
+- HOST entries without a cluster list discover and process their clusters at runtime. -#}
+{% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
+
+{% macro args(item, ctype, slug) %}
+    {% if not item.get('discover') %}
+    - component_type: {{ ctype | tojson }}
+    {% endif %}
+    - target_version: {{ (item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version) | tojson }}
+    - domain_id: {{ (item.entry.get('domain_id') or cfg.domain_id) | tojson }}
+    - options: {{ item.options | tojson }}
+    {% if ctype == 'HOST' %}
+    - host_image: {{ item.host_image | tojson }}
+    {% endif %}
+    {% if item.entry.get('draft_mode') is not none %}
+    - draft_mode: {{ item.entry.draft_mode | tojson }}
+    {% endif %}
+    {% if item.entry.get('schedule_for_later') %}
+    - schedule_for_later: true
+    - scheduled_timestamp: {{ item.entry.get('scheduled_timestamp') | tojson }}
+    {% endif %}
+    - checkpoint_file: {{ (cfg.checkpoint_file ~ '.' ~ slug ~ ('.' ~ item.suffix if item.suffix and not item.get('discover') else '') if cfg.checkpoint_file else none) | tojson }}
+    - profile: {{ cfg.profile | tojson }}
+    {% if not item.get('discover') %}
+    - skip_inapplicable: true
+    {% endif %}
+{%- endmacro %}
+
+{% macro component(slug, ctype) %}
+{% set running_jobs = salt['saltutil.running']() %}
+{% set active_jid = running_jobs[0]['jid'] if running_jobs else '' %}
+
+vcf-upgrade-{{ slug }}-gate:
+  test.succeed_without_changes:
+    - name: "VCF upgrade {{ ctype }}: ready to start"
+
+notify-vcf-upgrade-{{ slug }}-gate:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "VCF Upgrade {{ ctype }} ({{ slug }}): Gate Ready"
+        status: "Completed"
+        details: "Domain: {{ cfg.domain_id | default('N/A') }} | Ready to start"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+    - require:
+      - test: vcf-upgrade-{{ slug }}-gate
+
+{% set entries = [] %}
+{% for entry in by_type.get(ctype, []) %}
+{%   if ctype == 'HOST' %}
+{%     set clusters = entry.get('clusters') or [] %}
+{%     set option_cluster = (entry.get('options') or {}).get('cluster_id') %}
+{%     if not clusters and option_cluster %}
+{%       set clusters = [{'cluster_id': option_cluster}] %}
+{%     endif %}
+{%     for cluster in clusters %}
+{%       set options = dict(entry.get('options') or {}) %}
+{%       set _ = options.pop('personality_id', none) %}
+{%       set _ = options.update({'cluster_id': cluster.cluster_id}) %}
+{%       set _ = entries.append({'entry': entry, 'options': options, 'suffix': cluster.cluster_id,
+                                  'host_image': {'esx_version': cluster.get('esx_version', entry.get('esx_version'))}}) %}
+{%     else %}
+{%       set _ = entries.append({'entry': entry, 'options': entry.get('options') or {},
+                                  'suffix': 'domain-' ~ loop.index, 'discover': true,
+                                  'host_image': {'esx_version': entry.get('esx_version')}}) %}
+{%     endfor %}
+{%   else %}
+{%     set _ = entries.append({'entry': entry, 'options': entry.get('options') or {}, 'suffix': ''}) %}
+{%   endif %}
+{% endfor %}
+
+{% if not entries %}
+vcf-upgrade-{{ slug }}:
+  test.succeed_without_changes:
+    - name: "VCF upgrade {{ ctype }}: not configured, skipped"
+    - require:
+      - event: notify-vcf-upgrade-{{ slug }}-gate
+
+notify-vcf-upgrade-{{ slug }}-skipped:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: "VCF Upgrade {{ ctype }} ({{ slug }}): Upgrade"
+        status: "Skipped"
+        details: "Not configured in pillar"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+    - require:
+      - test: vcf-upgrade-{{ slug }}
+{% endif %}
+
+{% set last = namespace(id='notify-vcf-upgrade-' ~ slug ~ '-gate', mod='event') %}
+{% for item in entries %}
+{%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
+{%   set target_ver = item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version %}
+{%   set dom_id = item.entry.get('domain_id') or cfg.domain_id %}
+{%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}
+{%   if item.get('discover') %}
+{%     set steps = [('upgrade', 'host_clusters_upgraded')] %}
+{%   elif ctype == 'HOST' %}
+{%     set steps = [('image', 'host_image_imported')] + steps %}
+{%   endif %}
+{%   for step, func in steps %}
+{%     set scope_label = ("Domain Entry: " ~ item.suffix) if item.get('discover') else (("Cluster: " ~ item.suffix) if item.suffix else "") %}
+{%     set step_label = "VCF Upgrade " ~ ctype ~ " (" ~ slug ~ (", " ~ scope_label if scope_label else "") ~ "): " ~ (step | capitalize) %}
+{%     set state_key = "vcf_upgrade_|-" ~ base ~ "-" ~ step ~ "|-" ~ base ~ "-" ~ step ~ "|-" ~ func %}
+
+{{ base }}-{{ step }}:
+  vcf_upgrade.{{ func }}:
+{{ args(item, ctype, slug) }}
+    - require:
+      - {{ last.mod }}: {{ last.id }}
+
+notify-{{ base }}-{{ step }}:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: {{ step_label | tojson }}
+        status: "Completed"
+        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+        state_key: {{ state_key | tojson }}
+    - require:
+      - vcf_upgrade: {{ base }}-{{ step }}
+
+notify-{{ base }}-{{ step }}-failed:
+  event.send:
+    - name: custom/gchat/step_progress
+    - data:
+        step: {{ step_label | tojson }}
+        status: "Failed"
+        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        jid: {{ active_jid | tojson }}
+        minion: {{ opts['id'] | tojson }}
+        state_key: {{ state_key | tojson }}
+    - onfail:
+      - vcf_upgrade: {{ base }}-{{ step }}
+
+{%     set last.id = 'notify-' ~ base ~ '-' ~ step %}
+{%     set last.mod = 'event' %}
+{%   endfor %}
+{% endfor %}
+{% endmacro %}
