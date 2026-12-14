@@ -37,29 +37,28 @@ saltext.vcf:
 
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
-under the common `saltext.vcf:vcf_upgrade` key. The checkpoint defaults to
-`<Salt cachedir>/<host>-<component_type>-<target_build>.json`. The host comes from the SDDC Manager
-connection. When no target is provided, the filename uses the bundle version selected from the depot.
-An automatically named sequence joins its component types with `_` and its distinct resolved
-builds with `+`. Use one shared checkpoint for concurrent calls concerning the same upgrade.
-Do not mix standalone and ported workers.
+under the common `saltext.vcf:vcf_upgrade` key.
 
 ## Discover, preview, and execute
 
 ```bash
-salt-call vcf_upgrade.list_target_versions min_bump=ANY
-salt-call vcf_upgrade.list_bundle_builds 9.1.0.0
+salt-call vcf_upgrade.list_target_versions VCENTER min_bump=ANY
+salt-call vcf_upgrade.list_bundle_builds 9.1.0.0 SDDC_MANAGER PATCH
 salt-call vcf_upgrade.run dry_run=true
 salt-call state.single vcf_upgrade.upgraded name=management-upgrade test=true
 salt-call state.single vcf_upgrade.upgraded name=management-upgrade
 ```
 
-Release discovery lists candidates. It does not establish a supported upgrade
+Release discovery includes patch versions by default. Pass `min_bump=MAJOR_OR_MINOR` to filter them out. It does not establish a supported upgrade
 path; confirm that against the source and target release documentation.
+Pass both the component and image type to `list_bundle_builds`, `download_bundle`,
+and `plan`. Use the exact image type advertised by the depot. Upgrade workflows
+request `PATCH` for the component being upgraded.
+
 The state downloads the selected bundle, creates the upgrade, polls completion,
 and verifies inventory against the bundle's **per-component** target version.
 It rejects ambiguous builds, unrelated HOST clusters, and failed prechecks.
-Read-only states and dry runs submit no upgrades or checkpoint writes. A dry run
+Read-only states and dry runs submit no upgrades. A dry run
 still needs API access and valid configuration; it does not run actual prechecks.
 
 SDDC Manager creation uses `draftMode=false` and commits execution timing
@@ -110,7 +109,7 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-each with its own checkpoint. The SLS skips unconfigured components, components without
+using SDDC Manager inventory. The SLS skips unconfigured components, components without
 a matching upgrade bundle, components absent from the domain and components already at
 the target. A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
@@ -123,25 +122,21 @@ can time out locally without cancelling the remote upgrade.
 
 ## Resume and recovery
 
-Rerun with identical endpoint, sequence, domain, targets, and options. Atomic,
-restricted-permission checkpoints retain remote upgrade and check-set IDs.
-Completed units are skipped after inventory revalidation. Incomplete units
-reuse their saved IDs. Precheck failure never causes execution or recreation.
-Concurrent calls using the same checkpoint fail before mutation.
+Rerun with the same endpoint, domain, target and options. The workflow queries upgrade
+history and check sets before submitting work. It resumes a matching draft or active
+upgrade and verifies completed upgrades against inventory. Inspect the reported remote
+IDs in SDDC Manager if the resource scope, task outcome or matching operation is ambiguous.
+A recovered draft must expose the requested upgrade options. For example, some
+versions omit temporary network settings from the vCenter Reduced Downtime Migration
+upgrade response. An operator must verify and complete that draft in SDDC Manager.
 
-A changed request or malformed checkpoint fails closed. `CREATING` and
-`PRECHECK_SUBMITTING` mean a request may have reached the server without its
-reply being saved. Inspect SDDC Manager before editing the checkpoint: recover
-the existing remote ID and transition to `CREATED`/`PRECHECK_RUNNING`, preserving
-its domain, bundle, target, draft flag and fingerprint. If a request is proven
-not to have been accepted, reconcile the checkpoint deliberately. An uncertain
-execution commit that still appears DRAFT also requires reconciliation. Never
-reset blindly: populated checkpoints cannot be reset with `reset_checkpoint`.
-Archive a checkpoint only after confirming all associated remote work is
-complete or explicitly reconciled.
+Live workflows take a nonblocking lock for the SDDC Manager hostname under the minion's
+`cachedir/vcf-upgrade-locks`. The empty lock file carries no workflow progress.
+The OS releases the lock when the worker exits. Read-only runs do not acquire it.
+Coordinate workers on different minions because remote discovery and submission are separate API calls.
 
 If postvalidation fails because inventory is stale or unhealthy, rerun after
-checking the environment. The saved upgrade ID is monitored again; no replacement
+checking the environment. The discovered upgrade ID is monitored again; no replacement
 upgrade is created. API success verifies completion and inventory version/status,
 not application availability, backups, hardware compatibility, or every NSX
 transport node. Keep live acceptance checks specific to your environment.

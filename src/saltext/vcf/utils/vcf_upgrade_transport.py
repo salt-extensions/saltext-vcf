@@ -172,6 +172,8 @@ class SddcManagerClient:
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned invalid JSON"
                 ) from None
+            if method == "GET" and path == "/v1/system/check-sets" and isinstance(data, list):
+                return data
             if not isinstance(data, dict):
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned a non-object response"

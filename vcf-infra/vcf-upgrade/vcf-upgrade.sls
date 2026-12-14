@@ -6,7 +6,7 @@
     the run. The workflow skips unconfigured components, components without a matching
     depot bundle, components absent from the domain and components already at the target.
     Rerun to resume: finished components are skipped and an interrupted one
-    continues from its checkpoint.
+    discovers progress in SDDC Manager.
 
     Run a single component:  state.apply vcf-upgrade.<slug>   (e.g. vcenter)
 -#}

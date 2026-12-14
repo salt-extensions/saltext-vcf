@@ -28,14 +28,14 @@ def bundle(version="9.1.0-123", status="SUCCESSFUL", component="SDDC_MANAGER", b
         "id": bid,
         "version": version,
         "downloadStatus": status,
-        "components": [{"type": component, "toVersion": "9.1.0.0-456"}],
+        "components": [{"type": component, "imageType": "PATCH", "toVersion": "9.1.0.0-456"}],
     }
 
 
 def response(status=200, data=None, text=None):
     obj = Mock(status_code=status)
-    obj.text = json.dumps(data or {}) if text is None else text
-    obj.json.return_value = data or {}
+    obj.text = json.dumps(data if data is not None else {}) if text is None else text
+    obj.json.return_value = data if data is not None else {}
     return obj
 
 
@@ -154,9 +154,9 @@ def test_release_selection(provider):
     provider.client.elements.return_value = [
         {"version": v, "bom": [{"name": "SDDC_MANAGER"}]} for v in ["9.0.1.0", "9.0.3.0", "9.1.0.0"]
     ]
-    assert provider.list_target_versions(domain_id="domain-1", current_version="9.0.2.0") == [
-        "9.1.0.0"
-    ]
+    assert provider.list_target_versions(
+        "SDDC_MANAGER", domain_id="domain-1", current_version="9.0.2.0"
+    ) == ["9.1.0.0", "9.0.3.0"]
 
 
 def test_patch_precision_and_exact_build():
@@ -168,17 +168,17 @@ def test_patch_precision_and_exact_build():
 def test_bundle_ambiguity_includes_not_yet_downloaded_builds(provider):
     provider.client.elements.return_value = [bundle(), bundle("9.1.0-999", "AVAILABLE")]
     with pytest.raises(ERROR, match="Multiple"):
-        provider.find_bundle("SDDC_MANAGER", "9.1.0", "SUCCESSFUL")
+        provider.find_bundle("SDDC_MANAGER", "9.1.0", "SUCCESSFUL", image_type="PATCH")
 
 
 def test_duplicate_identical_bundle_rows_are_safe(provider):
     provider.client.elements.return_value = [bundle(), bundle()]
-    assert provider.find_bundle("SDDC_MANAGER", "9.1.0")["id"] == "bundle-1"
+    assert provider.find_bundle("SDDC_MANAGER", "9.1.0", image_type="PATCH")["id"] == "bundle-1"
 
 
 def test_different_ids_same_status_selects_the_first(provider):
     provider.client.elements.return_value = [bundle(), bundle(bid="bundle-2")]
-    assert provider.find_bundle("SDDC_MANAGER", "9.1.0")["id"] == "bundle-1"
+    assert provider.find_bundle("SDDC_MANAGER", "9.1.0", image_type="PATCH")["id"] == "bundle-1"
 
 
 def test_duplicate_build_prefers_the_downloaded_entry(provider):
@@ -186,7 +186,7 @@ def test_duplicate_build_prefers_the_downloaded_entry(provider):
         bundle(status="PENDING", bid="bundle-pending"),
         bundle(status="SUCCESSFUL", bid="bundle-done"),
     ]
-    assert provider.find_bundle("SDDC_MANAGER", "9.1.0")["id"] == "bundle-done"
+    assert provider.find_bundle("SDDC_MANAGER", "9.1.0", image_type="PATCH")["id"] == "bundle-done"
 
 
 def test_duplicate_build_with_no_downloaded_entry_selects_the_first(provider):
@@ -194,19 +194,22 @@ def test_duplicate_build_with_no_downloaded_entry_selects_the_first(provider):
         bundle(status="PENDING", bid="bundle-1"),
         bundle(status="PENDING", bid="bundle-2"),
     ]
-    assert provider.find_bundle("SDDC_MANAGER", "9.1.0")["id"] == "bundle-1"
+    assert provider.find_bundle("SDDC_MANAGER", "9.1.0", image_type="PATCH")["id"] == "bundle-1"
 
 
 @pytest.mark.parametrize("status", ["SUCCESSFUL", "IN_PROGRESS", "SCHEDULED"])
 def test_download_does_not_retrigger_existing_or_active_bundle(provider, status):
     provider.client.elements.return_value = [bundle(status=status)]
-    assert provider.ensure_bundle_download("SDDC_MANAGER", "9.1.0")["changed"] is False
+    assert (
+        provider.ensure_bundle_download("SDDC_MANAGER", "9.1.0", image_type="PATCH")["changed"]
+        is False
+    )
     provider.client.patch.assert_not_called()
 
 
 def test_download_patch_payload(provider):
     provider.client.elements.return_value = [bundle(status="AVAILABLE")]
-    assert provider.ensure_bundle_download("SDDC_MANAGER", "9.1.0")["changed"]
+    assert provider.ensure_bundle_download("SDDC_MANAGER", "9.1.0", image_type="PATCH")["changed"]
     provider.client.patch.assert_called_once_with(
         "/v1/bundles/bundle-1", {"bundleDownloadSpec": {"downloadNow": True}}
     )
@@ -315,8 +318,8 @@ def test_hcx_uses_patch_bundle_not_install(provider):
         bundle("patch", "PATCH", "PENDING"),
         bundle("install", "INSTALL", "SUCCESSFUL"),
     ]
-    assert provider.find_bundle("HCX", "9.2.0-12345678")["id"] == "patch"
-    assert provider.find_bundle("HCX", "9.2.0-12345678", "SUCCESSFUL") is None
+    assert provider.find_bundle("HCX", "9.2.0-12345678", image_type="PATCH")["id"] == "patch"
+    assert provider.find_bundle("HCX", "9.2.0-12345678", "SUCCESSFUL", image_type="PATCH") is None
 
 
 def test_nsx_edge_payload_is_edge_only(provider):
@@ -336,9 +339,9 @@ def test_nsx_edge_payload_is_edge_only(provider):
     "kwargs",
     [
         {"component_type": "INVALID"},
-        {"draft_mode": True},
+        {"component_type": "SDDC_MANAGER", "draft_mode": True},
         {"component_type": "NSX_T_MANAGER", "draft_mode": False},
-        {"schedule_for_later": True},
+        {"component_type": "SDDC_MANAGER", "schedule_for_later": True},
         {"component_type": "HOST"},
     ],
 )
@@ -354,6 +357,7 @@ def test_scheduled_creation(provider):
         "domain-1",
         "bundle-1",
         "9.1.0-123",
+        component_type="SDDC_MANAGER",
         schedule_for_later=True,
         scheduled_timestamp="2030-01-01T00:00:00Z",
     )
@@ -520,15 +524,20 @@ def workflow(provider, tmp_path):
     provider.start_precheck = Mock(return_value={"checkSetId": "run-1"})
     provider.wait_precheck = Mock(return_value={"failed": False})
     provider.execute_upgrade = Mock(return_value={"changed": True})
-    orch = orchestration.VcfUpgradeOrchestrator(
-        provider, checkpoint_file=str(tmp_path / "checkpoint.json")
-    )
+    provider.find_upgrade = Mock(return_value=None)
+    provider.validate_recovered_options = Mock()
+    provider.active_bundle = Mock(return_value=None)
+    provider.find_precheck = Mock(return_value=None)
+    provider.ensure_resource_idle = Mock()
+    provider.find_personality = Mock(return_value=None)
+    orch = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
     return orch, provider
 
 
 def test_single_component_runs_and_rerun_skips(workflow):
     orch, obj = workflow
     assert orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")["changed"] is True
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "IN_PROGRESS"}
     assert orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")["changed"] is False
     obj.create_upgrade.assert_called_once()
     assert obj.validate_post_upgrade.call_count == 2
@@ -558,13 +567,16 @@ def test_post_upgrade_validation_does_not_retry_client_error(workflow, monkeypat
 def test_sddc_manager_precheck_runs_before_create(workflow):
     orch, obj = workflow
     calls = []
-    obj.start_precheck.side_effect = lambda *a, **k: calls.append("precheck") or {
-        "checkSetId": "run-1"
-    }
-    obj.create_upgrade.side_effect = lambda **k: calls.append("create") or {
-        "upgradeId": "upgrade-1",
-        "draftModeUsed": False,
-    }
+    obj.start_precheck.side_effect = lambda *a, **k: (
+        calls.append("precheck") or {"checkSetId": "run-1"}
+    )
+    obj.create_upgrade.side_effect = lambda **k: (
+        calls.append("create")
+        or {
+            "upgradeId": "upgrade-1",
+            "draftModeUsed": False,
+        }
+    )
     orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
     assert calls == ["precheck", "create"]
     assert obj.start_precheck.call_args.args[0] is None
@@ -591,30 +603,38 @@ def test_resume_after_monitor_failure_reuses_upgrade_id(workflow):
     with pytest.raises(ERROR):
         orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
     obj.wait_upgrade.side_effect = None
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "IN_PROGRESS"}
     assert orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")["changed"] is False
     obj.create_upgrade.assert_called_once()
 
 
-def test_unknown_creation_outcome_requires_reconciliation(workflow):
-    orch, obj = workflow
-    obj.create_upgrade.side_effect = transport.SddcConnectionError("lost response")
-    with pytest.raises(ERROR):
-        orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    with pytest.raises(ERROR, match="outcome is unknown"):
-        orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    obj.create_upgrade.assert_called_once()
+def test_lost_nsx_creation_reply_recovers_remote_draft(workflow):
+    orch, provider = workflow
+    provider.create_upgrade.side_effect = transport.SddcConnectionError("lost response")
+    provider.find_upgrade.side_effect = [None, None, {"id": "remote-draft", "status": "DRAFT"}]
+    result = _stage(orch, "NSX_T_MANAGER", "precheck")
+    assert result["data"]["sequence"][0]["upgradeId"] == "remote-draft"
+    provider.create_upgrade.assert_called_once()
+    provider.execute_upgrade.assert_not_called()
 
 
-def test_checkpoint_rejects_changed_target_and_corruption(workflow):
-    orch, obj = workflow
-    orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    with pytest.raises(ERROR, match="different"):
-        orch.full_upgrade("SDDC_MANAGER", "9.2.0-999")
-    with open(orch.checkpoint_file, "w", encoding="utf-8") as stream:
-        stream.write("{")
-    with pytest.raises(ERROR, match="Cannot read checkpoint"):
-        orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    obj.create_upgrade.assert_called_once()
+def test_lost_creation_reply_without_remote_upgrade_stops(workflow):
+    orch, provider = workflow
+    provider.create_upgrade.side_effect = transport.SddcConnectionError("lost response")
+    with pytest.raises(ERROR, match="Creation outcome unknown"):
+        _stage(orch, "NSX_T_MANAGER", "precheck")
+    provider.create_upgrade.assert_called_once()
+    provider.execute_upgrade.assert_not_called()
+
+
+def test_rejected_creation_is_reported_as_is(workflow):
+    orch, provider = workflow
+    provider.create_upgrade.side_effect = transport.SddcHttpError(
+        "POST", "/v1/upgrades", 400, "invalid spec"
+    )
+    with pytest.raises(ERROR, match="invalid spec"):
+        _stage(orch, "NSX_T_MANAGER", "precheck")
+    provider.create_upgrade.assert_called_once()
 
 
 def test_create_only_draft_then_resume_full_workflow(workflow):
@@ -623,6 +643,7 @@ def test_create_only_draft_then_resume_full_workflow(workflow):
     seq = [{"type": "NSX_T_MANAGER"}]
     assert orch.sequence(seq, "9.1.0-123", create_only=True)["changed"]
     obj.execute_upgrade.assert_not_called()
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "DRAFT"}
     assert orch.sequence(seq, "9.1.0-123")["changed"]
     obj.create_upgrade.assert_called_once()
     obj.start_precheck.assert_called_once()
@@ -637,7 +658,7 @@ def test_skip_inapplicable_skips_absent_or_current_component(workflow):
     assert result["changed"] is False
     assert result["data"]["sequence"][0]["skipped"] is True
     obj.create_upgrade.assert_not_called()
-    obj.find_bundle.assert_called_once_with("NSX_EDGE", "9.1.0-123")
+    obj.find_bundle.assert_called_once_with("NSX_EDGE", "9.1.0-123", image_type="PATCH")
 
 
 @pytest.mark.parametrize("previous_create_attempt", [False, True])
@@ -653,7 +674,6 @@ def test_absent_hcx_skips_every_stage_without_submitting(workflow, previous_crea
             orch.sequence([spec], "9.1.0-123", stage="precheck")
         obj.create_upgrade.reset_mock()
 
-    checkpoint = orch._load()
     obj.client.get.return_value = {"hcxManagers": []}
     for stage in ("validate", "precheck", "upgrade", "report"):
         result = orch.sequence([spec], "9.1.0-123", stage=stage)
@@ -662,14 +682,8 @@ def test_absent_hcx_skips_every_stage_without_submitting(workflow, previous_crea
             result["comment"] == "VCF upgrade skipped for HCX (HCX is not deployed in the domain)"
         )
 
-    assert orch._load() == checkpoint
     obj.create_upgrade.assert_not_called()
     obj.start_precheck.assert_not_called()
-    if previous_create_attempt:
-        obj.client.get.return_value = {"hcxManagers": [{"id": "hcx-1"}]}
-        with pytest.raises(ERROR, match="submission outcome is unknown"):
-            orch.sequence([spec], "9.1.0-123", stage="precheck")
-        obj.create_upgrade.assert_not_called()
 
 
 def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(workflow):
@@ -679,6 +693,7 @@ def test_skip_inapplicable_runs_when_applicable_and_resumes_started_component(wo
     assert orch.sequence([spec], "9.1.0-123")["changed"] is True
     obj.create_upgrade.assert_called_once()
     # Checkpointed progress is never re-evaluated; the finished component is just verified.
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "COMPLETED_WITH_SUCCESS"}
     obj.inapplicable_reason.reset_mock()
     assert orch.sequence([spec], "9.1.0-123")["changed"] is False
     obj.inapplicable_reason.assert_not_called()
@@ -709,7 +724,6 @@ def test_completed_edge_upgrade_is_skipped_on_another_minion(workflow, previous_
             orch.sequence([spec], "9.1.0-123", stage="precheck")
         obj.create_upgrade.reset_mock()
     obj.client.elements.return_value = [completed_edge_upgrade()]
-    checkpoint = orch._load()
 
     for stage in ("validate", "precheck", "upgrade", "report"):
         result = orch.sequence([spec], "9.1.0-123", stage=stage)
@@ -722,7 +736,6 @@ def test_completed_edge_upgrade_is_skipped_on_another_minion(workflow, previous_
     )
     obj.create_upgrade.assert_not_called()
     obj.start_precheck.assert_not_called()
-    assert orch._load() == checkpoint
 
 
 @pytest.mark.parametrize(
@@ -778,7 +791,7 @@ def test_no_target_uses_latest_depot_bundle(workflow):
     obj.latest_bundle = Mock(return_value=bundle(version="9.1.0-456"))
     result = orch.sequence([{"type": "SDDC_MANAGER", "skip_inapplicable": True}], None)
     assert result["changed"] is True
-    obj.latest_bundle.assert_called_once_with("SDDC_MANAGER")
+    obj.latest_bundle.assert_called_once_with("SDDC_MANAGER", "PATCH")
     assert obj.find_bundle.call_args.args[:2] == ("SDDC_MANAGER", "9.1.0-456")
 
 
@@ -788,7 +801,7 @@ def test_no_target_and_no_bundle_skips_component_or_fails(workflow):
     result = orch.sequence([{"type": "HCX", "skip_inapplicable": True}], None)
     assert result["data"]["sequence"][0]["skipped"] is True
     obj.create_upgrade.assert_not_called()
-    with pytest.raises(Exception, match="No target configured"):
+    with pytest.raises(Exception, match="No bundle found"):
         orch.sequence(["HCX"], None)
 
 
@@ -809,9 +822,7 @@ def test_missing_target_bundle_skips_every_sls_stage(workflow, component):
         assert result["changed"] is False
         assert "no upgrade bundle in the depot for target 9.1.0-123" in result["comment"]
         assert result["data"]["sequence"][0]["skipped"] is True
-    assert orch._load()["components"] == {}
     provider.inapplicable_reason.assert_not_called()
-    provider.management_domain_id.assert_not_called()
     prepare.assert_not_called()
     provider.create_upgrade.assert_not_called()
 
@@ -819,7 +830,7 @@ def test_missing_target_bundle_skips_every_sls_stage(workflow, component):
 def test_sequence_continues_when_one_target_bundle_is_missing(workflow):
     orch, provider = workflow
     provider.inapplicable_reason = Mock(return_value=None)
-    provider.find_bundle.side_effect = lambda component, *_: (
+    provider.find_bundle.side_effect = lambda component, *_, **kw: (
         bundle(component=component) if component == "SDDC_MANAGER" else None
     )
     result = orch.sequence(
@@ -832,25 +843,23 @@ def test_sequence_continues_when_one_target_bundle_is_missing(workflow):
     provider.create_upgrade.assert_called_once()
 
 
-def test_missing_bundle_does_not_hide_checkpointed_progress(workflow):
+def test_active_target_discovery_failure_prevents_creation(workflow):
     orch, provider = workflow
-    provider.inapplicable_reason = Mock(return_value=None)
-    spec = {"type": "SDDC_MANAGER", "skip_inapplicable": True}
-    orch.sequence([spec], "9.1.0-123", stage="upgrade")
-    provider.find_bundle.return_value = None
-    with pytest.raises(ERROR, match="No bundle found for SDDC_MANAGER"):
-        orch.sequence([spec], "9.1.0-123", stage="report")
+    provider.active_bundle.side_effect = ERROR("cannot resolve active bundle")
+    with pytest.raises(ERROR, match="active bundle"):
+        orch.sequence(["SDDC_MANAGER"])
+    provider.create_upgrade.assert_not_called()
 
 
-def test_started_component_keeps_its_checkpointed_target(workflow):
-    orch, obj = workflow
-    obj.inapplicable_reason = Mock(return_value=None)
-    obj.latest_bundle = Mock(return_value=bundle(version="9.1.0-123"))
-    spec = {"type": "SDDC_MANAGER", "skip_inapplicable": True}
-    orch.sequence([spec], None)
-    obj.latest_bundle.return_value = bundle(version="9.2.0-999")  # newer build appears later
-    assert orch.sequence([dict(spec)], None)["changed"] is False
-    obj.create_upgrade.assert_called_once()
+def test_started_component_keeps_its_live_target(workflow):
+    orch, provider = workflow
+    provider.active_bundle.return_value = bundle()
+    provider.latest_bundle = Mock()
+    provider.find_upgrade.return_value = {"id": "existing", "status": "IN_PROGRESS"}
+    result = orch.sequence(["SDDC_MANAGER"])
+    assert result["data"]["sequence"][0]["targetVersion"] == "9.1.0-123"
+    provider.latest_bundle.assert_not_called()
+    provider.create_upgrade.assert_not_called()
 
 
 def test_latest_bundle_picks_newest_build_of_component(provider):
@@ -867,16 +876,16 @@ def test_latest_bundle_picks_newest_build_of_component(provider):
             hcx_install,
         ]
     )
-    assert provider.latest_bundle("SDDC_MANAGER")["id"] == "c"
-    assert provider.latest_bundle("HCX")["id"] == "d"
-    assert provider.latest_bundle("VCENTER") is None
+    assert provider.latest_bundle("SDDC_MANAGER", image_type="PATCH")["id"] == "c"
+    assert provider.latest_bundle("HCX", image_type="PATCH")["id"] == "d"
+    assert provider.latest_bundle("VCENTER", image_type="PATCH") is None
 
 
 def _stage(orch, name, stage):
     return orch.sequence([{"type": name}], "9.1.0-123", stage=stage)
 
 
-def test_host_sls_stages_use_checkpointed_personality(workflow, monkeypatch):
+def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
     orch, provider = workflow
     provider.inapplicable_reason = Mock(return_value=None)
     provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
@@ -903,19 +912,27 @@ def test_host_sls_stages_use_checkpointed_personality(workflow, monkeypatch):
         run("precheck")
     provider.create_upgrade.assert_not_called()
     assert run("image")["changed"] is True
+    provider.find_personality.return_value = "uploaded-personality"
     assert run("image")["changed"] is False
     upload.assert_called_once()
     assert run("validate")["changed"] is False
     run("precheck")
     assert provider.create_upgrade.call_args.kwargs["personality_id"] == "uploaded-personality"
     provider.execute_upgrade.assert_not_called()
+    provider.find_upgrade.return_value = {
+        "id": "upgrade-1",
+        "status": "DRAFT",
+        "resourceUpgradeSpecs": [{"personalitySpec": {"personalityId": "uploaded-personality"}}],
+    }
     run("upgrade")
+    provider.find_upgrade.return_value["status"] = "COMPLETED_WITH_SUCCESS"
     run("report")
     assert run("image")["changed"] is False
     provider.create_upgrade.assert_called_once()
 
 
 def test_host_state_upgrades_discovered_clusters_in_order(workflow, monkeypatch, tmp_path):
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
     _, provider = workflow
     provider.client.elements.return_value = [{"id": "c2"}, {"id": "c0"}, {"id": "c1"}]
     provider.inapplicable_reason = Mock(
@@ -924,14 +941,20 @@ def test_host_state_upgrades_discovered_clusters_in_order(workflow, monkeypatch,
         )
     )
     provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
-    prepare = Mock(
-        side_effect=lambda _, profile, spec, bundle, name: Mock(
-            return_value=f"personality-{spec['options']['cluster_id']}"
-        )
-    )
+    images = {}
+
+    def prepare_image(_, profile, spec, bundle, name):
+        def upload():
+            images[name] = "personality-" + spec["options"]["cluster_id"]
+            return images[name]
+
+        return upload
+
+    prepare = Mock(side_effect=prepare_image)
+    provider.find_personality.side_effect = images.get
     monkeypatch.setattr(execution, "_provider", Mock(return_value=provider))
     monkeypatch.setattr(execution, "_prepare_host_image", prepare)
-    monkeypatch.setattr(execution, "_u", lambda: {"checkpoint_file": str(tmp_path / "upgrade")})
+    monkeypatch.setattr(execution, "_u", lambda: {})
     monkeypatch.setattr(
         states,
         "__salt__",
@@ -955,17 +978,28 @@ def test_host_state_upgrades_discovered_clusters_in_order(workflow, monkeypatch,
         (call.kwargs["cluster_id"], call.kwargs["personality_id"])
         for call in provider.create_upgrade.call_args_list
     ] == [("c1", "personality-c1"), ("c2", "personality-c2")]
-    assert (tmp_path / "upgrade.host.c1").is_file()
-    assert (tmp_path / "upgrade.host.c2").is_file()
-    assert not (tmp_path / "upgrade.host.c0").exists()
+    assert len(list(tmp_path.rglob("*.lock"))) == 1
+    assert not list(tmp_path.rglob("*.json"))
     provider.client.elements.assert_called_with("/v1/clusters", {"domainId": "workload"})
     provider.management_domain_id.assert_not_called()
+    provider.find_upgrade.side_effect = lambda domain, bundle, component, opts: (
+        {
+            "id": "existing",
+            "status": "SUCCESS",
+            "resourceUpgradeSpecs": [
+                {"personalitySpec": {"personalityId": "personality-" + opts["cluster_id"]}}
+            ],
+        }
+        if opts["cluster_id"] != "c0"
+        else None
+    )
     assert states.host_clusters_upgraded("hosts", **args)["changes"] == {}
     assert prepare.call_count == 2
     assert provider.create_upgrade.call_count == 2
 
 
-def test_host_state_skips_empty_management_domain(provider, monkeypatch):
+def test_host_state_skips_empty_management_domain(provider, monkeypatch, tmp_path):
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
     provider.management_domain_id = Mock(return_value="management")
     provider.client.elements.return_value = []
     monkeypatch.setattr(execution, "_provider", Mock(return_value=provider))
@@ -997,6 +1031,7 @@ def test_host_image_failure_blocks_precheck_and_repeat_submission(workflow):
     provider.inapplicable_reason.return_value = None
     with pytest.raises(ERROR, match="upload outcome unknown"):
         import_image()
+    provider.find_personality.side_effect = [ERROR("image submission outcome is unknown"), None]
     with pytest.raises(ERROR, match="image submission outcome is unknown"):
         import_image()
     with pytest.raises(ERROR, match="run the host image import step first"):
@@ -1040,6 +1075,9 @@ def test_packaged_host_image_uses_bundle_and_imports_committed_image(
             else []
         )
     )
+    vc_get.side_effect = list(vc_get.side_effect) + [{"version": "older"}, []]
+    provider.ensure_resource_idle = Mock()
+    provider.personality_upload_task = Mock(return_value=None)
     vc_post = Mock(side_effect=["draft-1", {"value": "vc-task"}])
     vc_put = Mock()
     vc_wait = Mock(return_value={"status": "SUCCEEDED"})
@@ -1121,7 +1159,10 @@ def test_draft_component_runs_as_separate_steps(workflow):
     assert pre["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
     obj.create_upgrade.assert_called_once()
     obj.execute_upgrade.assert_not_called()
-    assert _stage(orch, "VCENTER", "precheck")["data"]["sequence"][0]["skipped"] is True
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "DRAFT"}
+    obj.find_precheck.return_value = "run-1"
+    obj.precheck_status = Mock(return_value={"failed": False})
+    assert not _stage(orch, "VCENTER", "precheck")["changed"]
 
     with pytest.raises(Exception, match="not upgraded yet"):
         _stage(orch, "VCENTER", "report")
@@ -1130,6 +1171,7 @@ def test_draft_component_runs_as_separate_steps(workflow):
     obj.execute_upgrade.assert_called_once()
     obj.validate_post_upgrade.assert_not_called()
 
+    obj.find_upgrade.return_value["status"] = "COMPLETED_WITH_SUCCESS"
     rep = _stage(orch, "VCENTER", "report")
     assert rep["data"]["sequence"][0]["status"] == "COMPLETED"
     obj.validate_post_upgrade.assert_called_once()
@@ -1137,33 +1179,15 @@ def test_draft_component_runs_as_separate_steps(workflow):
     assert _stage(orch, "VCENTER", "report")["changed"] is False
 
 
-def test_vcenter_report_reuses_checkpoint_domain_when_discovery_is_unreachable(workflow):
-    orch, obj = workflow
-    assert (
-        _stage(orch, "VCENTER", "upgrade")["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
-    )
-    obj.management_domain_id.reset_mock()
-    obj.management_domain_id.side_effect = orchestration.SddcConnectionError(
-        "SDDC Manager API GET /v1/domains connection failed"
-    )
-
-    with pytest.raises(
-        ERROR, match="Checkpoint belongs to a different endpoint, target or sequence"
-    ):
-        orch.sequence(["VCENTER"], "9.1.0-123", domain_id="another-domain", stage="report")
-
-    result = _stage(orch, "VCENTER", "report")
-    assert result["data"]["sequence"][0]["status"] == "COMPLETED"
-    obj.management_domain_id.assert_not_called()
-    obj.validate_post_upgrade.assert_called_once_with(
-        "domain-1",
-        "VCENTER",
-        "9.1.0-123",
-        bundle_id="bundle-1",
-        cluster_id=None,
-        check_version=True,
-    )
-    obj.create_upgrade.assert_called_once()
+def test_report_needs_live_domain_or_explicit_id(workflow):
+    orch, provider = workflow
+    provider.management_domain_id.side_effect = ERROR("unreachable")
+    with pytest.raises(ERROR, match="unreachable"):
+        _stage(orch, "VCENTER", "report")
+    provider.find_upgrade.return_value = {"id": "upgrade-1", "status": "COMPLETED_WITH_SUCCESS"}
+    assert not orch.sequence(["VCENTER"], "9.1.0-123", domain_id="domain-1", stage="report")[
+        "changed"
+    ]
 
 
 def test_sddc_manager_precheck_step_never_creates_the_upgrade(workflow):
@@ -1171,7 +1195,10 @@ def test_sddc_manager_precheck_step_never_creates_the_upgrade(workflow):
     pre = _stage(orch, "SDDC_MANAGER", "precheck")
     assert pre["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
     obj.create_upgrade.assert_not_called()
+    obj.find_precheck.return_value = "run-1"
+    obj.precheck_status = Mock(return_value={"failed": False})
     _stage(orch, "SDDC_MANAGER", "upgrade")
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "COMPLETED_WITH_SUCCESS"}
     obj.create_upgrade.assert_called_once()
     obj.start_precheck.assert_called_once()  # the upgrade step does not repeat the precheck
     assert _stage(orch, "SDDC_MANAGER", "report")["data"]["sequence"][0]["status"] == "COMPLETED"
@@ -1252,6 +1279,9 @@ def test_failed_precheck_never_executes_or_recreates(workflow):
     orch, obj = workflow
     obj.create_upgrade.return_value["draftModeUsed"] = True
     obj.wait_precheck.side_effect = ERROR("precheck failed")
+    obj.find_upgrade.side_effect = [None, None, {"status": "DRAFT", "id": "upgrade-1"}]
+    obj.find_precheck.side_effect = [None, "run-1"]
+    obj.precheck_status = Mock(return_value={"failed": False})
     for _ in range(2):
         with pytest.raises(ERROR, match="precheck failed"):
             orch.full_upgrade("NSX_T_MANAGER", "9.1.0-123")
@@ -1260,52 +1290,32 @@ def test_failed_precheck_never_executes_or_recreates(workflow):
     obj.start_precheck.assert_called_once()
 
 
-@pytest.mark.parametrize("legacy_checkpoint", [False, True])
-def test_failed_draft_precheck_rerun_starts_fresh_on_same_upgrade(workflow, legacy_checkpoint):
-    orch, obj = workflow
-    obj.create_upgrade.return_value["draftModeUsed"] = True
-    failure = {
-        "status": "COMPLETED_WITH_SUCCESS",
-        "failed": True,
-        "issues": [{"validationName": "NSX-T Backup Configuration"}] * 2,
-    }
-    obj.start_precheck.side_effect = [{"checkSetId": "run-1"}, {"checkSetId": "run-2"}]
-    obj.wait_precheck.side_effect = (
-        [ERROR("VCF precheck run-1 failed")] if legacy_checkpoint else [failure]
+def test_failed_draft_precheck_rerun_starts_fresh_on_same_upgrade(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {"status": "DRAFT", "id": "draft-1"}
+    provider.find_precheck.return_value = "failed-1"
+    provider.precheck_status = Mock(
+        return_value={"failed": True, "status": "COMPLETED_WITH_FAILURE"}
     )
-    with pytest.raises(ERROR, match="VCF precheck run-1 failed") as error:
-        _stage(orch, "NSX_T_MANAGER", "precheck")
-    checkpoint = orch._load()["components"]["NSX_T_MANAGER"]
-    assert checkpoint["phase"] == ("PRECHECK_RUNNING" if legacy_checkpoint else "PRECHECK_FAILED")
-    assert checkpoint["checkSetId"] == ("run-1" if legacy_checkpoint else None)
-    if not legacy_checkpoint:
-        assert str(error.value).endswith(": NSX-T Backup Configuration")
-
-    success = {"status": "COMPLETED_WITH_SUCCESS", "failed": False}
-    obj.wait_precheck.reset_mock()
-    obj.wait_precheck.side_effect = [failure, success] if legacy_checkpoint else [success]
-    result = _stage(orch, "NSX_T_MANAGER", "precheck")
-    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
-    assert [call.args[0] for call in obj.wait_precheck.call_args_list] == (
-        ["run-1", "run-2"] if legacy_checkpoint else ["run-2"]
+    assert _stage(orch, "NSX_T_MANAGER", "precheck")["changed"]
+    provider.create_upgrade.assert_not_called()
+    provider.execute_upgrade.assert_not_called()
+    provider.start_precheck.assert_called_once_with(
+        "draft-1", "domain-1", "bundle-1", "NSX_T_MANAGER"
     )
-    assert obj.start_precheck.call_count == 2
-    assert obj.start_precheck.call_args.args[0] == "upgrade-1"
-    obj.create_upgrade.assert_called_once()
-    obj.execute_upgrade.assert_not_called()
 
 
 def test_partial_draft_precheck_failure_keeps_running_check_set(workflow):
     orch, obj = workflow
     obj.create_upgrade.return_value["draftModeUsed"] = True
     obj.wait_precheck.return_value = {"status": "IN_PROGRESS", "failed": True}
+    obj.find_upgrade.side_effect = [None, None, {"status": "DRAFT", "id": "upgrade-1"}]
+    obj.find_precheck.side_effect = [None, "run-1"]
+    obj.precheck_status = Mock(return_value={"failed": True, "status": "IN_PROGRESS"})
     for _ in range(2):
-        with pytest.raises(ERROR, match="VCF precheck run-1 failed"):
+        with pytest.raises(ERROR, match="Precheck failed"):
             _stage(orch, "NSX_T_MANAGER", "precheck")
 
-    checkpoint = orch._load()["components"]["NSX_T_MANAGER"]
-    assert checkpoint["checkSetId"] == "run-1"
-    assert checkpoint["phase"] == "PRECHECK_RUNNING"
     obj.start_precheck.assert_called_once()
     obj.execute_upgrade.assert_not_called()
 
@@ -1333,20 +1343,18 @@ def test_host_expansion_discards_display_name_and_keeps_cluster_identity(workflo
     assert "name" not in result[0]["options"]
 
 
-def test_dry_run_does_not_write_checkpoint_or_submit(workflow):
+def test_dry_run_does_not_write_or_submit(workflow, tmp_path):
     orch, obj = workflow
     assert orch.full_upgrade("SDDC_MANAGER", "9.1.0-123", dry_run=True)["changed"]
-    assert not __import__("pathlib").Path(orch.checkpoint_file).exists()
+    assert not list(tmp_path.iterdir())
     obj.create_upgrade.assert_not_called()
 
 
-def test_checkpoint_lock_prevents_concurrent_mutation(workflow):
-    orch, obj = workflow
-    other = orchestration.VcfUpgradeOrchestrator(obj, checkpoint_file=orch.checkpoint_file)
-    with orch._lock():
-        with pytest.raises(ERROR, match="Another upgrade"):
-            other.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    obj.create_upgrade.assert_not_called()
+def test_overlapping_resource_task_prevents_submission(provider):
+    provider.client.elements.return_value = [{"id": "task-1", "status": "IN_PROGRESS"}]
+    with pytest.raises(ERROR, match="task-1"):
+        provider.ensure_resource_idle("domain-1")
+    provider.client.elements.assert_called_once_with("/v1/tasks", {"resourceId": "domain-1"})
 
 
 def test_state_test_mode_reports_none_and_does_not_monitor(monkeypatch):
@@ -1369,7 +1377,7 @@ def test_execution_run_is_wired_to_workflow(monkeypatch, workflow):
     orch, obj = workflow
     monkeypatch.setattr(execution, "_orch", lambda *a, **kw: orch)
     monkeypatch.setattr(execution, "_u", lambda: {"target_build": "9.1.0-123"})
-    assert execution.run()["changed"] is True
+    assert execution.run(component_type="SDDC_MANAGER")["changed"] is True
     obj.create_upgrade.assert_called_once()
 
 
@@ -1441,6 +1449,12 @@ class SimulatedSddc:
                         ]
                     }
                 )
+            if path == "/v1/tasks":
+                return response(data={"elements": []})
+            if path == "/v1/system/check-sets":
+                return response(data=[])
+            if path == "/v1/upgrades":
+                return response(data={"elements": list(self.upgrades.values())})
             if path.startswith("/v1/upgrades/"):
                 return response(data=self.upgrades[path.rsplit("/", 1)[-1]])
             if path.startswith("/v1/system/check-sets/run-"):
@@ -1449,6 +1463,11 @@ class SimulatedSddc:
             if path == "/v1/upgrades":
                 uid = "upgrade-" + str(len(self.upgrades))
                 self.upgrades[uid] = {
+                    **body,
+                    "vcenterUpgradeUserInputSpec": (
+                        body.get("vcenterUpgradeUserInputSpecs") or [{}]
+                    )[0],
+                    "nsxtUpgradeUserInputSpec": (body.get("nsxtUpgradeUserInputSpecs") or [{}])[0],
                     "id": uid,
                     "status": "DRAFT" if body["draftMode"] else "COMPLETED_WITH_SUCCESS",
                 }
@@ -1503,7 +1522,7 @@ class SimulatedSddc:
                     assert body["resources"][0]["checkSets"] == [{"checkSetId": "selected-1"}]
                     self.prechecked.add(uid)
                 else:
-                    assert body["metadata"] == {"targetVersion": "9.1.0.0"}
+                    assert body["metadata"]["targetVersion"] == "9.1.0.0"
                     assert body["resources"] == [
                         {
                             "resourceId": "sddc.example.test",
@@ -1530,9 +1549,7 @@ def test_real_transport_whole_sequence_and_idempotent_rerun(tmp_path):
     server = SimulatedSddc()
     obj = api.VcfUpgradeProvider("manager.test", "u", "p")
     obj.client.session.request = server.request
-    orch = orchestration.VcfUpgradeOrchestrator(
-        obj, checkpoint_file=str(tmp_path / "checkpoint.json")
-    )
+    orch = orchestration.VcfUpgradeOrchestrator(obj, cachedir=tmp_path)
     sequence = [
         "SDDC_MANAGER",
         "NSX_T_MANAGER",
@@ -1551,9 +1568,8 @@ def test_real_transport_whole_sequence_and_idempotent_rerun(tmp_path):
     assert (
         sum(method == "POST" and path == "/v1/upgrades" for method, path, body in server.calls) == 4
     )
-    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text())
-    assert all(c["phase"] == "COMPLETED" for c in checkpoint["components"].values())
-    assert "password" not in (tmp_path / "checkpoint.json").read_text()
+    assert len(list(tmp_path.rglob("*.lock"))) == 1
+    assert not list(tmp_path.rglob("*.json"))
 
 
 def test_inventory_version_layouts():
@@ -1611,16 +1627,6 @@ def test_health_skips_version_only_for_nsx_without_datapath(workflow):
     assert obj.validate_post_upgrade.call_args.kwargs["check_version"] is True
     orch._health(plan, "VCENTER", {})
     assert obj.validate_post_upgrade.call_args.kwargs["check_version"] is True
-
-
-def test_incomplete_reset_rejected(workflow):
-    orch, obj = workflow
-    obj.wait_upgrade.side_effect = ERROR("monitor interrupted")
-    with pytest.raises(ERROR):
-        orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    with pytest.raises(ERROR, match="Cannot reset"):
-        orch.sequence(["SDDC_MANAGER"], "9.1.0-123", reset_checkpoint=True)
-    obj.create_upgrade.assert_called_once()
 
 
 def test_resource_without_id_never_triggers_run(provider):
@@ -1691,7 +1697,7 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
     assert execution._provider().client.base_url == "https://default.test:443"
     assert execution._provider(profile="other").client.base_url == "https://other.test:8443"
     assert execution._u()["target_build"] == "9.1.0-123"
-    assert execution._orch().checkpoint_file == "/tmp/salt-cache/vcf-upgrade.json"
+    assert execution._orch().provider.client.base_url
 
 
 def test_native_port_does_not_import_standalone_package():
@@ -1735,17 +1741,17 @@ def test_upgrade_poll_does_not_hide_authorization_failure(provider):
     assert provider.client.get.call_count == 1
 
 
-def test_unknown_precheck_submission_is_not_retriggered(workflow):
-    orch, obj = workflow
-    obj.create_upgrade.return_value["draftModeUsed"] = True
-    obj.start_precheck.side_effect = transport.SddcConnectionError("lost response")
+def test_lost_precheck_reply_uses_discovered_check_set(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {"id": "draft", "status": "DRAFT"}
+    provider.start_precheck.side_effect = transport.SddcConnectionError("lost response")
     with pytest.raises(ERROR):
-        orch.full_upgrade("VCENTER", "9.1.0-123")
-    with pytest.raises(ERROR, match="outcome is unknown"):
-        orch.full_upgrade("VCENTER", "9.1.0-123")
-    obj.create_upgrade.assert_called_once()
-    obj.start_precheck.assert_called_once()
-    obj.execute_upgrade.assert_not_called()
+        _stage(orch, "VCENTER", "precheck")
+    provider.find_precheck.return_value = "remote-check"
+    provider.precheck_status = Mock(return_value={"failed": False})
+    _stage(orch, "VCENTER", "precheck")
+    assert provider.wait_precheck.call_args.args[0] == "remote-check"
+    provider.start_precheck.assert_called_once()
 
 
 def test_postcondition_failure_resumes_without_new_upgrade(workflow):
@@ -1753,6 +1759,7 @@ def test_postcondition_failure_resumes_without_new_upgrade(workflow):
     obj.validate_post_upgrade.return_value = {"healthy": False}
     with pytest.raises(ERROR, match="inventory validation"):
         orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "COMPLETED_WITH_SUCCESS"}
     obj.validate_post_upgrade.return_value = {"healthy": True}
     orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
     obj.create_upgrade.assert_called_once()
@@ -1789,21 +1796,11 @@ def test_profile_typo_rejected_before_connecting():
         )
 
 
-def test_nullable_checkpoint_uses_salt_cachedir(monkeypatch):
-    monkeypatch.setattr(execution, "__opts__", {"cachedir": "/tmp/salt-test"}, raising=False)
-    monkeypatch.setattr(execution, "_u", lambda: {"checkpoint_file": None})
-    monkeypatch.setattr(execution, "_provider", lambda **kw: Mock())
-    assert execution._orch().checkpoint_file == "/tmp/salt-test/vcf-upgrade.json"
-
-
 def test_completed_dry_run_is_unchanged_and_does_not_write(workflow):
-    from pathlib import Path
-
     orch, obj = workflow
     orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
-    before = Path(orch.checkpoint_file).read_bytes()
+    obj.find_upgrade.return_value = {"id": "upgrade-1", "status": "COMPLETED_WITH_SUCCESS"}
     assert not orch.full_upgrade("SDDC_MANAGER", "9.1.0-123", dry_run=True)["changed"]
-    assert Path(orch.checkpoint_file).read_bytes() == before
     obj.create_upgrade.assert_called_once()
 
 
@@ -1890,53 +1887,231 @@ def test_depot_sync_enabled_only_for_online_depots(depot, expected):
     assert execution._sync_depot_enabled({"depot": depot}) is expected
 
 
-def test_default_checkpoint_name_uses_host_component_and_target(monkeypatch):
-    opts = {"cachedir": "/cache", "pillar": {}}
-    monkeypatch.setattr(execution, "__opts__", opts, raising=False)
-    provider = Mock()
-    provider.client.base_url = "https://sddc.example.test:8243"
-    monkeypatch.setattr(execution, "_provider", lambda **kw: provider)
-    orch = execution._orch(None, "VCENTER", "9.1.2-12345678")
-    assert orch.checkpoint_file == "/cache/sddc.example.test-VCENTER-9.1.2-12345678.json"
-    # An explicit file, or one from the pillar, still wins.
-    assert execution._orch("/x.json", "VCENTER", "1").checkpoint_file == "/x.json"
-    opts["pillar"] = {"saltext.vcf": {"vcf_upgrade": {"checkpoint_file": "/p.json"}}}
-    assert execution._orch(None, "VCENTER", "1").checkpoint_file == "/p.json"
-    # Calls with no component/target keep the legacy shared name.
-    opts["pillar"] = {}
-    assert execution._orch().checkpoint_file == "/cache/vcf-upgrade.json"
+@pytest.mark.parametrize("ctype", orchestration.COMPONENT_ORDER)
+def test_bundle_selection_matches_image_type_on_requested_component(provider, ctype):
+    component = api._api_component(ctype)
+    patch = bundle(component=component, bid="patch")
+    install = bundle(component=component, bid="install")
+    install["components"][0]["imageType"] = "INSTALL"
+    install["components"].append({"type": "OTHER", "imageType": "PATCH"})
+    unknown = bundle(component=component, bid="unknown")
+    del unknown["components"][0]["imageType"]
+    provider.client.elements.return_value = [unknown, install, patch]
+    assert provider.find_bundle(ctype, patch["version"], image_type="PATCH")["id"] == "patch"
+    assert (
+        provider.ensure_bundle_download(ctype, patch["version"], image_type="PATCH")["bundleId"]
+        == "patch"
+    )
+    assert provider.latest_bundle(ctype, image_type="PATCH")["id"] == "patch"
+    assert (
+        provider.plan(ctype, patch["version"], "domain", image_type="PATCH")["bundleId"] == "patch"
+    )
+    orch = orchestration.VcfUpgradeOrchestrator(provider)
+    assert (
+        orch.bundle_downloaded(ctype, patch["version"], image_type="INSTALL")["data"]["bundleId"]
+        == "install"
+    )
+    provider.client.elements.return_value = [unknown, install]
+    assert provider.list_bundle_builds(patch["version"], ctype, "PATCH") == []
+    assert provider.list_bundle_builds(patch["version"], ctype, "INSTALL") == [install["version"]]
 
 
-def test_depot_target_checkpoint_is_reused_between_stages(monkeypatch, tmp_path, workflow):
-    _, provider = workflow
-    provider.latest_bundle = Mock(return_value=bundle())
-    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
-    monkeypatch.setattr(execution, "_u", dict)
-    monkeypatch.setattr(execution, "_provider", lambda **kwargs: provider)
-    expected = tmp_path / "manager.test-SDDC_MANAGER-9.1.0-123.json"
+def test_future_depot_image_type_matches_only_requested_component_and_build(provider):
+    selected = bundle(component="VCENTER", bid="future")
+    selected["components"][0]["imageType"] = "FUTURE_TYPE"
+    other_build = dict(selected, id="other-build", version="9.1.0-234")
+    wrong_component = bundle(component="VCENTER", bid="wrong-component")
+    wrong_component["components"].append({"type": "HOST", "imageType": "FUTURE_TYPE"})
+    provider.client.elements.return_value = [other_build, wrong_component, selected]
 
-    result = execution.run(stage="precheck")
-    assert result["data"]["checkpointFile"] == str(expected)
-    assert expected.is_file()
+    assert provider.find_bundle("VCENTER", "9.1.0-123", image_type="FUTURE_TYPE") == selected
+    assert provider.list_bundle_builds("9.1.0", "VCENTER", "FUTURE_TYPE") == [
+        "9.1.0-234",
+        "9.1.0-123",
+    ]
+    assert (
+        provider.ensure_bundle_download("VCENTER", "9.1.0-123", image_type="FUTURE_TYPE")[
+            "bundleId"
+        ]
+        == "future"
+    )
 
-    provider.latest_bundle.return_value = bundle(version="9.1.0-456")
-    assert execution.run(stage="upgrade")["data"]["checkpointFile"] == str(expected)
-    assert execution.run(stage="report")["data"]["checkpointFile"] == str(expected)
-    provider.latest_bundle.assert_called_once_with("SDDC_MANAGER")
-    provider.create_upgrade.assert_called_once()
-    assert sorted(tmp_path.glob("*.json")) == [expected]
+
+def test_recover_upgrade_via_bundle_task_and_check_nsx_phase(provider):
+    task = {
+        "id": "task-1",
+        "resources": [
+            {"type": "BUNDLE", "resourceId": "bundle-1"},
+            {"type": "UPGRADE_ID", "resourceId": "upgrade-1"},
+        ],
+    }
+    provider.client.elements.side_effect = [[], [task], [], [task]]
+    detail = completed_edge_upgrade()
+    detail["id"] = "upgrade-1"
+    detail["status"] = "INPROGRESS"
+    detail["nsxtUpgradeUserInputSpec"]["nsxtUpgradeOptions"]["isEdgeOnlyUpgrade"] = False
+    provider.client.get.return_value = detail
+    assert provider.find_upgrade("domain-1", "bundle-1", "NSX_EDGE", {}) == detail
+    assert provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {}) is None
+    provider.client.post.assert_not_called()
 
 
-def test_run_sequence_checkpoint_uses_depot_target(monkeypatch, tmp_path, workflow):
-    _, provider = workflow
-    provider.latest_bundle = Mock(side_effect=[bundle(), None])
-    sequence = ["SDDC_MANAGER", {"type": "HCX", "skip_inapplicable": True}]
-    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
-    monkeypatch.setattr(execution, "_u", lambda: {"sequence": sequence})
-    monkeypatch.setattr(execution, "_provider", lambda **kwargs: provider)
+def test_missing_nsx_phase_blocks_submission(provider):
+    detail = completed_edge_upgrade()
+    del detail["nsxtUpgradeUserInputSpec"]
+    provider.client.elements.side_effect = [[detail], []]
+    provider.client.get.return_value = detail
+    with pytest.raises(ERROR, match="confirm NSX phase"):
+        provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {})
 
-    expected = tmp_path / "manager.test-SDDC_MANAGER_HCX-9.1.0-123.json"
-    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
-    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
-    assert provider.latest_bundle.call_count == 2
-    assert sorted(tmp_path.glob("*.json")) == [expected]
+
+def test_find_precheck_correlates_upgrade_resource_and_target(provider):
+    target = "9.1.0.0-456"
+    resource = {"type": "VCENTER", "domainId": "d", "targetVersion": target}
+    row = {
+        "id": "right",
+        "timestamp": 2,
+        "domainInputs": [{"domainId": "d"}],
+        "metadata": {"upgradeId": "u", "targetVersion": target, "resources": [resource]},
+    }
+    rows = [
+        row,
+        dict(row, id="older", timestamp=1),
+        dict(
+            row,
+            id="other-upgrade",
+            timestamp=3,
+            metadata=dict(row["metadata"], upgradeId="another"),
+        ),
+        dict(
+            row,
+            id="other-domain",
+            timestamp=4,
+            metadata=dict(row["metadata"], resources=[dict(resource, domainId="elsewhere")]),
+        ),
+    ]
+    provider.client.get.side_effect = [bundle(component="VCENTER"), rows]
+    assert provider.find_precheck("u", "d", "b", "VCENTER") == "right"
+    provider.client.get.assert_called_with("/v1/system/check-sets", params={"domainId": "d"})
+
+
+def test_personality_recovery_waits_for_accepted_import(provider):
+    task = {
+        "id": "t",
+        "type": "PERSONALITY_UPLOAD",
+        "status": "IN_PROGRESS",
+        "name": "vSphere Lifecycle Manager Image Upload esx-123",
+    }
+    provider.client.elements.side_effect = [
+        [task],
+        [{"personalityId": "p", "personalityName": "esx-123"}],
+    ]
+    assert provider.import_host_personality("esx-123", "v", "c") == "p"
+    provider.client.wait_task.assert_called_once()
+    provider.client.post.assert_not_called()
+
+
+def test_host_reuses_committed_image_after_interruption(provider, monkeypatch):
+    monkeypatch.setattr(execution, "__opts__", {}, raising=False)
+    monkeypatch.setattr(
+        execution.esxi_vlcm, "base_image_get", Mock(return_value={"version": "9.1.0-0.0.123"})
+    )
+    create = Mock()
+    monkeypatch.setattr(execution.cluster_config_software, "draft_create", create)
+    provider.import_host_personality = Mock(return_value="p")
+    assert (
+        execution._create_host_image(provider, None, "c", "mor", "v", "image", "9.1.0-0.0.123")
+        == "p"
+    )
+    create.assert_not_called()
+
+
+def test_recovered_vcenter_draft_requires_requested_network(provider):
+    payload = provider.build_upgrade_payload(
+        "d",
+        "b",
+        "9.1.0-123",
+        "VCENTER",
+        vcenter_upgrade_mechanism="ReducedDowntimeMigration",
+        vcenter_network_mode="STATIC",
+        vcenter_temporary_ip="10.1.2.3",
+        vcenter_temporary_gateway="10.1.2.1",
+        vcenter_temporary_subnet_mask="255.255.255.0",
+    )
+    spec = dict(payload["vcenterUpgradeUserInputSpecs"][0])
+    detail = {"id": "u", "vcenterUpgradeUserInputSpec": spec}
+    provider.validate_recovered_options(detail, payload)
+    del spec["temporaryNetwork"]
+    with pytest.raises(ERROR, match="temporaryNetwork"):
+        provider.validate_recovered_options(detail, payload)
+
+
+def test_recovered_nsx_draft_requires_requested_parallel_options(provider):
+    provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
+    payload = provider.build_upgrade_payload(
+        "d", "b", "9.1.0-123", "NSX_T_MANAGER", nsx_host_clusters_upgrade_parallel=True
+    )
+    detail = {
+        "id": "u",
+        "nsxtUpgradeUserInputSpec": deepcopy(payload["nsxtUpgradeUserInputSpecs"][0]),
+    }
+    detail["nsxtUpgradeUserInputSpec"]["nsxtUpgradeOptions"]["isHostClustersUpgradeParallel"] = (
+        False
+    )
+    with pytest.raises(ERROR, match="isHostClustersUpgradeParallel"):
+        provider.validate_recovered_options(detail, payload)
+
+
+def test_rechecks_remote_after_precheck_and_before_create(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.side_effect = [None, {"id": "other-worker", "status": "INPROGRESS"}]
+    result = _stage(orch, "SDDC_MANAGER", "upgrade")
+    assert result["data"]["sequence"][0]["upgradeId"] == "other-worker"
+    provider.create_upgrade.assert_not_called()
+
+
+def test_single_component_requires_explicit_selection(workflow, monkeypatch):
+    orch, provider = workflow
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(execution, "_u", lambda: {})
+    with pytest.raises(ERROR, match="explicit component_type"):
+        execution.run()
+    provider.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("component", ["VCENTER", "SDDC_MANAGER"])
+def test_ambiguous_domain_precheck_resource_rejected(provider, component):
+    appliances = [{"fqdn": name, "domain": {"id": "domain"}} for name in ("one", "two")]
+    provider.client.get.return_value = {"vcenters": appliances}
+    provider.client.elements.return_value = appliances
+    with pytest.raises(ERROR, match="Ambiguous"):
+        provider._precheck_resource_id("domain", component)
+    provider.client.post.assert_not_called()
+
+
+def test_manager_lock_blocks_second_worker_before_discovery(workflow, tmp_path):
+    orch, provider = workflow
+    other = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
+    with orch.manager_lock():
+        with pytest.raises(ERROR, match="Another VCF upgrade"):
+            other.sequence(["SDDC_MANAGER"], "9.1.0-123")
+        provider.find_bundle.assert_not_called()
+        provider.create_upgrade.assert_not_called()
+    assert other.sequence(["SDDC_MANAGER"], "9.1.0-123")["changed"]
+
+
+def test_read_only_sequence_does_not_create_lock_directory(workflow):
+    orch, _ = workflow
+    orch.sequence(["SDDC_MANAGER"], "9.1.0-123", dry_run=True)
+    orch.sequence(["SDDC_MANAGER"], "9.1.0-123", stage="validate")
+    assert not orch.lock_dir.exists()
+
+
+def test_host_cluster_lock_covers_discovery(workflow, monkeypatch):
+    orch, provider = workflow
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(execution, "_u", lambda: {})
+    with orch.manager_lock():
+        with pytest.raises(ERROR, match="Another VCF upgrade"):
+            execution.run_host_clusters(domain_id="domain-1")
+    provider.client.elements.assert_not_called()

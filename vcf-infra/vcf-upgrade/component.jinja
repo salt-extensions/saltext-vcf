@@ -10,7 +10,7 @@
         precheck  bundle download, draft and prechecks; never starts the upgrade
         upgrade   executes the upgrade and waits for it to finish
         report    verifies the target version in the inventory
-      Each step resumes from the component's own checkpoint file, so a run shows which
+      Each step discovers the component's progress in SDDC Manager, so a run shows which
       component and step failed and a rerun continues from there.
 - HOST entries without a cluster list discover and process their clusters at runtime. -#}
 {% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
@@ -32,7 +32,6 @@
     - schedule_for_later: true
     - scheduled_timestamp: {{ item.entry.get('scheduled_timestamp') | tojson }}
     {% endif %}
-    - checkpoint_file: {{ (cfg.checkpoint_file ~ '.' ~ slug ~ ('.' ~ item.suffix if item.suffix and not item.get('discover') else '') if cfg.checkpoint_file else none) | tojson }}
     - profile: {{ cfg.profile | tojson }}
     {% if not item.get('discover') %}
     - skip_inapplicable: true

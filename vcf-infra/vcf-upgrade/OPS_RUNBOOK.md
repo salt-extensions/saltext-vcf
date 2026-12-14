@@ -139,8 +139,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
     "vcf_upgrade": {
       "depot": {"type": "online"},
       "component_type": "<COMPONENT>",
-      "target_build": "<release>-<build>",
-      "checkpoint_file": "/var/cache/salt/minion/vcf-upgrade-<component>.json"
+      "target_build": "<release>-<build>"
     }
   }
 }'
@@ -199,20 +198,12 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `{"type": "online"}` | Triggers a depot sync on SDDC Manager and waits for it to finish before the bundle lookup. A failed sync stops the run with SDDC Manager's error. Set `"sync": false` to skip it. Dry runs never start a sync. |
 | `{"type": "offline", "bundle_file_path": ..., "manifest_file_path": ..., "signature_file_path": ...}` | Registers the staged offline bundle files first. Set `"upload": false` on a rerun after the bundle is registered. |
 
-## 8. Checkpoints and resuming
+## 8. Resuming an upgrade
 
-Progress is saved in `checkpoint_file` (default `/var/cache/salt/minion/vcf-upgrade.json`) with the
-remote upgrade IDs.
-
-- To resume an interrupted run, rerun with the same endpoint, targets, options and checkpoint file.
-- Use a separate `checkpoint_file` for each separate upgrade. A different target against an old
-  checkpoint fails with `Checkpoint belongs to a different endpoint, target or sequence`.
-- A request that SDDC Manager rejects outright (HTTP 400, 403, 404, 422) leaves no pending mark. A
-  server error or timeout leaves the checkpoint in `CREATING` and the next run stops with
-  `submission outcome is unknown`. Check `GET /v1/upgrades` on SDDC Manager. If nothing new was
-  created, move the checkpoint aside (`mv ... .bak`). If an upgrade exists, keep the checkpoint
-  and resolve it first.
-- Do not delete a checkpoint while its remote upgrade is running or half finished.
+Rerun the same state with the same domain, target and options. Inspect matching
+records in `GET /v1/upgrades` and `GET /v1/system/check-sets?domainId=<domain-id>`
+when SDDC Manager returns ambiguous history. Use the reported upgrade or task ID
+to inspect its status before resolving the conflict.
 
 ## 9. Long runs and monitoring
 
@@ -229,7 +220,6 @@ do not want a terminal tied up. Check progress with `GET /v1/upgrades` or the SD
 | `ID ... multiple state declarations of the same type` | an old formula with several steps under one ID | use the current formula |
 | `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | `domain_id: null` |
 | `no upgrade bundle in the depot for target <build>` | the SLS skipped a component without a matching bundle | section 6 lists how to check the depot |
-| `Checkpoint belongs to a different endpoint, target or sequence` | old checkpoint for another request | section 8 |
 | `submission outcome is unknown` | create call may have reached SDDC Manager | section 8 |
 | `HTTP 400 (UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE ...)` | bundle not applicable to the domain, for example NSX 9.2.0 while SDDC Manager is on 9.1.x | choose a bundle that matches the current release, or upgrade SDDC Manager first |
 | `Expected one vCenter depot base image for HOST bundle ESXi version …` | missing or ambiguous vLCM depot match | Confirm the image is available in vCenter, or set a matching `esx_version` explicitly |

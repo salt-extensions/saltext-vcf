@@ -14,7 +14,8 @@ from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 
 DEPOT_SYNC_PATH = "/v1/system/settings/depot/depot-sync-info"
 
-SUCCESS_UPGRADE = {"COMPLETED_WITH_SUCCESS", "SUCCESSFUL", "SUCCESS"}
+SUCCESS_UPGRADE = {"COMPLETED_WITH_SUCCESS", "SUCCESSFUL", "SUCCESS", "NOT_NEEDED"}
+ACTIVE_UPGRADE = {"INPROGRESS", "IN_PROGRESS", "SCHEDULED", "QUEUED", "CANCELLING"}
 FAIL_UPGRADE = {
     "FAILED",
     "COMPLETED_WITH_FAILURE",
@@ -23,6 +24,8 @@ FAIL_UPGRADE = {
     "COMPLETED_WITH_WARNING",
     "COMPLETED_WITH_ERRORS",
     "SKIPPED",
+    "TIMEDOUT",
+    "COMPLETED_WITH_INVALID_DATA",
 }
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
 
@@ -62,6 +65,8 @@ def _version_match(target, bundle_version):
 
 
 def _component(value):
+    if not value:
+        raise CommandExecutionError("An explicit component_type is required")
     value = str(value).upper()
     if value not in COMPONENTS:
         raise CommandExecutionError(f"Unsupported component_type: {value}")
@@ -73,21 +78,16 @@ def _api_component(value):
     return API_COMPONENT.get(value, value)
 
 
-def _bundle_types(bundle):
-    """Component types of a bundle; also accepts ``softwareType`` and the bundle-level type."""
-    types = {c.get("type") or c.get("softwareType") for c in bundle.get("components", [])}
-    return types | {bundle.get("bundleType")}
-
-
-def _upgrade_bundle_includes(bundle, component_type):
-    if component_type == "HCX":
-        # The depot may publish HCX installation and upgrade packages for the same build.
-        return any(
-            (component.get("type") or component.get("softwareType")) == "HCX"
-            and component.get("imageType") == "PATCH"
-            for component in bundle.get("components", [])
-        )
-    return component_type in _bundle_types(bundle)
+def _matching_components(bundle, component_type, image_type):
+    """Match both fields on the same depot component."""
+    if not isinstance(image_type, str) or not image_type.strip():
+        raise CommandExecutionError("A nonempty image_type is required")
+    return [
+        component
+        for component in bundle.get("components", [])
+        if (component.get("type") or component.get("softwareType")) == component_type
+        and component.get("imageType") == image_type
+    ]
 
 
 def _id(value, name):
@@ -115,10 +115,10 @@ class VcfUpgradeProvider:
 
     def list_target_versions(
         self,
-        component_type="SDDC_MANAGER",
+        component_type,
         domain_id=None,
         current_version=None,
-        min_bump="MAJOR_OR_MINOR",
+        min_bump="ANY",
     ):
         component_type = _api_component(component_type)
         if min_bump not in {"MAJOR_OR_MINOR", "ANY"}:
@@ -153,12 +153,12 @@ class VcfUpgradeProvider:
             reverse=True,
         )
 
-    def list_bundle_builds(self, release_version, component_type="SDDC_MANAGER"):
+    def list_bundle_builds(self, release_version, component_type, image_type):
         component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = {}
         for b in bundles:
-            if not _upgrade_bundle_includes(b, component_type):
+            if not _matching_components(b, component_type, image_type):
                 continue
             if not _version_match(release_version, b.get("version")):
                 continue
@@ -181,7 +181,12 @@ class VcfUpgradeProvider:
     @staticmethod
     def _sync_running(info):
         status = str((info or {}).get("syncStatus", "")).upper()
-        return "PROGRESS" in status or status in {"RUNNING", "PENDING", "STARTED", "SYNCING"}
+        return "PROGRESS" in status or status in {
+            "RUNNING",
+            "PENDING",
+            "STARTED",
+            "SYNCING",
+        }
 
     def sync_depot(self, timeout=3600, interval=30):
         """Refresh the online depot, then wait until the sync ends.
@@ -206,12 +211,12 @@ class VcfUpgradeProvider:
             )
         return info
 
-    def find_bundle(self, component_type, target_version=None, status=None):
+    def find_bundle(self, component_type, target_version=None, status=None, *, image_type):
         component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = []
         for b in bundles:
-            if not _upgrade_bundle_includes(b, component_type):
+            if not _matching_components(b, component_type, image_type):
                 continue
             if not _version_match(target_version, b.get("version")):
                 continue
@@ -232,12 +237,12 @@ class VcfUpgradeProvider:
                 return b
         return matches[0] if matches else None
 
-    def latest_bundle(self, component_type):
+    def latest_bundle(self, component_type, image_type):
         """Return the newest bundle of a component in the depot, or ``None``."""
         component_type = _api_component(component_type)
         best, best_key = None, None
         for b in self.client.elements("/v1/bundles"):
-            if not _upgrade_bundle_includes(b, component_type):
+            if not _matching_components(b, component_type, image_type):
                 continue
             try:
                 parts, build = _version(b.get("version"))
@@ -248,8 +253,10 @@ class VcfUpgradeProvider:
                 best, best_key = b, key
         return best
 
-    def ensure_bundle_download(self, component_type, target_version=None):
-        existing = self.find_bundle(component_type, target_version, "SUCCESSFUL")
+    def ensure_bundle_download(self, component_type, target_version=None, *, image_type):
+        existing = self.find_bundle(
+            component_type, target_version, "SUCCESSFUL", image_type=image_type
+        )
         if existing:
             return {
                 "changed": False,
@@ -258,7 +265,7 @@ class VcfUpgradeProvider:
                 "downloadStatus": "SUCCESSFUL",
                 "alreadyDownloaded": True,
             }
-        b = self.find_bundle(component_type, target_version, None)
+        b = self.find_bundle(component_type, target_version, None, image_type=image_type)
         if not b:
             raise CommandExecutionError(
                 f"No {component_type} bundle found for target {target_version}"
@@ -299,10 +306,10 @@ class VcfUpgradeProvider:
 
     def management_domain_id(self):
         domains = self.client.elements("/v1/domains")
-        for d in domains:
-            if str(d.get("type", "")).upper() == "MANAGEMENT":
-                return d.get("id")
-        raise CommandExecutionError("Could not determine management domain id")
+        matches = {d.get("id") for d in domains if str(d.get("type", "")).upper() == "MANAGEMENT"}
+        if len(matches) != 1:
+            raise CommandExecutionError("Could not determine a unique management domain id")
+        return _id(matches.pop(), "management domain id")
 
     def current_domain_version(self, domain_id):
         releases = self.client.elements("/v1/releases", {"domainId": _id(domain_id, "domain_id")})
@@ -311,9 +318,16 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("Could not resolve a unique current domain release")
         return versions.pop()
 
-    def plan(self, component_type="SDDC_MANAGER", target_version=None, domain_id=None):
+    def plan(
+        self,
+        component_type,
+        target_version=None,
+        domain_id=None,
+        *,
+        image_type,
+    ):
         domain_id = domain_id or self.management_domain_id()
-        b = self.find_bundle(component_type, target_version, "SUCCESSFUL")
+        b = self.find_bundle(component_type, target_version, "SUCCESSFUL", image_type=image_type)
         if not b:
             raise CommandExecutionError("Target bundle is not downloaded successfully")
         return {
@@ -369,7 +383,13 @@ class VcfUpgradeProvider:
         return None
 
     def inapplicable_reason(
-        self, component_type, domain_id, target_version, cluster_id=None, *, bundle_id=None
+        self,
+        component_type,
+        domain_id,
+        target_version,
+        cluster_id=None,
+        *,
+        bundle_id=None,
     ):
         """Return why a component needs no upgrade, or ``None`` when it should run.
 
@@ -396,7 +416,7 @@ class VcfUpgradeProvider:
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 return f"cluster {cluster_id} is not in the domain"
         if not bundle_id:
-            bundle = self.find_bundle(ctype, target_version)
+            bundle = self.find_bundle(ctype, target_version, image_type="PATCH")
             if not bundle:
                 return None
             bundle_id = bundle["id"]
@@ -407,7 +427,11 @@ class VcfUpgradeProvider:
             return None
         try:
             health = self.validate_post_upgrade(
-                domain_id, ctype, target_version, bundle_id=bundle_id, cluster_id=cluster_id
+                domain_id,
+                ctype,
+                target_version,
+                bundle_id=bundle_id,
+                cluster_id=cluster_id,
             )
         except CommandExecutionError:
             return None
@@ -422,7 +446,7 @@ class VcfUpgradeProvider:
         domain_id,
         bundle_id,
         target_version,
-        component_type="SDDC_MANAGER",
+        component_type,
         draft_mode=None,
         schedule_for_later=False,
         scheduled_timestamp=None,
@@ -595,7 +619,12 @@ class VcfUpgradeProvider:
         return payload
 
     def create_upgrade(
-        self, domain_id, bundle_id, target_version, component_type="SDDC_MANAGER", **options
+        self,
+        domain_id,
+        bundle_id,
+        target_version,
+        component_type,
+        **options,
     ):
         """Create from the same validated payload used by read-only preflight."""
         payload = self.build_upgrade_payload(
@@ -627,7 +656,7 @@ class VcfUpgradeProvider:
         _id(upgrade_id, "upgrade_id")
         schedule_for_later = boolean(schedule_for_later, "schedule_for_later")
         status = str(self.upgrade_status(upgrade_id).get("status", "")).upper()
-        if status in SUCCESS_UPGRADE | {"SCHEDULED", "IN_PROGRESS"}:
+        if status in SUCCESS_UPGRADE | ACTIVE_UPGRADE:
             return {"changed": False, "upgradeStatus": status}
         if status != "DRAFT":
             raise CommandExecutionError(
@@ -639,7 +668,10 @@ class VcfUpgradeProvider:
             body = {"scheduledTimestamp": scheduled_timestamp, "upgradeNow": False}
         else:
             body = {"upgradeNow": True}
-        return {"changed": True, "response": self.client.patch(f"/v1/upgrades/{upgrade_id}", body)}
+        return {
+            "changed": True,
+            "response": self.client.patch(f"/v1/upgrades/{upgrade_id}", body),
+        }
 
     def wait_draft(self, upgrade_id, timeout=7200, interval=60):
         deadline, interval = poll_settings(timeout, interval)
@@ -647,7 +679,7 @@ class VcfUpgradeProvider:
             status = str(self.upgrade_status(upgrade_id).get("status", "")).upper()
             if status == "DRAFT":
                 return
-            if status not in {"PENDING", "IN_PROGRESS"}:
+            if status not in {"PENDING", "IN_PROGRESS", "INPROGRESS", "QUEUED"}:
                 raise CommandExecutionError(f"Expected DRAFT upgrade; found {status or 'UNKNOWN'}")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError("Timed out waiting for draft creation")
@@ -655,17 +687,231 @@ class VcfUpgradeProvider:
     def upgrade_status(self, upgrade_id):
         return self.client.get(f"/v1/upgrades/{_id(upgrade_id, 'upgrade_id')}")
 
+    def ensure_resource_idle(self, resource_id):
+        """Reject overlapping submissions while SDDC Manager reports work on the resource."""
+        for task in self.client.elements(
+            "/v1/tasks", {"resourceId": _id(resource_id, "resource_id")}
+        ):
+            status = str(task.get("status") or "").upper().replace(" ", "_")
+            if status not in SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED"}:
+                raise CommandExecutionError(
+                    f"Resource {resource_id} has unresolved task {task.get('id')}: {status}"
+                )
+
+    def active_bundle(self, domain_id, component_type, options):
+        """Resolve an unfinished upgrade before choosing a newer catalog build."""
+        rows = self.client.elements("/v1/upgrades", {"domainId": domain_id})
+        matches = {}
+        for row in rows:
+            if row.get("status") in SUCCESS_UPGRADE | FAIL_UPGRADE:
+                continue
+            bid = _id(row.get("bundleId"), "bundle_id")
+            bundle = self.client.get(f"/v1/bundles/{bid}")
+            if not _matching_components(bundle, _api_component(component_type), "PATCH"):
+                continue
+            upgrade = self.find_upgrade(domain_id, bid, component_type, options)
+            if upgrade and upgrade["status"] not in SUCCESS_UPGRADE | FAIL_UPGRADE:
+                matches[bid] = bundle
+        if len(matches) > 1:
+            raise CommandExecutionError(
+                f"Multiple active bundle targets for {component_type}: {sorted(matches)}"
+            )
+        return next(iter(matches.values()), None)
+
+    def find_upgrade(self, domain_id, bundle_id, component_type, options):
+        """Recover a single upgrade for this domain, bundle, resource and NSX phase."""
+        matches = {}
+        scope = options.get("cluster_id") if component_type == "HOST" else domain_id
+        rows = self.client.elements("/v1/upgrades", {"domainId": domain_id, "bundleId": bundle_id})
+        # Upgrade tasks are indexed by BUNDLE even when the new upgrade is not
+        # yet returned by the domain history. Hydrate their UPGRADE_ID to verify scope.
+        ids = {row.get("id") for row in rows}
+        for task in self.client.elements("/v1/tasks", {"resourceId": bundle_id}):
+            resources = task.get("resources") or []
+            upgrade_ids = {r.get("resourceId") for r in resources if r.get("type") == "UPGRADE_ID"}
+            if not upgrade_ids:
+                if (
+                    "UPGRADE" in str(task.get("type") or "")
+                    and task.get("status") not in SUCCESS_UPGRADE | FAIL_UPGRADE
+                ):
+                    raise CommandExecutionError(
+                        f"Cannot resolve upgrade ID for task {task.get('id')}"
+                    )
+                continue
+            if len(upgrade_ids) != 1 or not any(
+                r.get("type") == "BUNDLE" and r.get("resourceId") == bundle_id for r in resources
+            ):
+                raise CommandExecutionError(
+                    f"Cannot confirm upgrade scope for task {task.get('id')}"
+                )
+            uid = upgrade_ids.pop()
+            if uid not in ids:
+                rows.append({"id": uid, "bundleId": bundle_id})
+                ids.add(uid)
+        for row in rows:
+            if row.get("bundleId") not in (None, bundle_id):
+                continue
+            uid = _id(row.get("id"), "upgrade_id")
+            detail = self.upgrade_status(uid)
+            if detail.get("bundleId") != bundle_id:
+                raise CommandExecutionError(f"Cannot confirm bundle for upgrade {uid}")
+            resources = detail.get("resourceUpgradeSpecs") or []
+            if not resources or not all(r.get("resourceId") for r in resources):
+                raise CommandExecutionError(f"Cannot confirm resource scope for upgrade {uid}")
+            if detail.get("resourceType") not in (
+                None,
+                "CLUSTER" if component_type == "HOST" else "DOMAIN",
+            ):
+                continue
+            if scope not in {r["resourceId"] for r in resources}:
+                continue
+            if len(resources) != 1:
+                raise CommandExecutionError(f"Upgrade {uid} includes additional resources")
+            if component_type == "HOST" and options.get("personality_id"):
+                personality_id = (resources[0].get("personalitySpec") or {}).get("personalityId")
+                if personality_id != options["personality_id"]:
+                    raise CommandExecutionError(
+                        f"Upgrade {uid} has a different or unknown HOST personality"
+                    )
+            if component_type in {"NSX_T_MANAGER", "NSX_EDGE"}:
+                nsx = detail.get("nsxtUpgradeUserInputSpec") or {}
+                phase = nsx.get("nsxtUpgradeOptions") or {}
+                expected = {
+                    "isMpUpgrade": component_type != "NSX_EDGE"
+                    and boolean(options.get("nsx_mp_upgrade", True)),
+                    "isDatapathApplianceUpgrade": component_type == "NSX_EDGE"
+                    or boolean(options.get("nsx_datapath_appliance_upgrade", False)),
+                    "isEdgeOnlyUpgrade": component_type != "NSX_EDGE"
+                    and boolean(options.get("nsx_edge_only_upgrade", False)),
+                }
+                if not all(isinstance(phase.get(k), bool) for k in expected):
+                    raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {uid}")
+                if (
+                    any(phase[k] != v for k, v in expected.items())
+                    or nsx.get("nsxtEdgeClusterUpgradeSpecs")
+                    or nsx.get("nsxtHostClusterUpgradeSpecs")
+                ):
+                    continue
+            matches[uid] = dict(detail, id=uid)
+        if len(matches) > 1:
+            raise CommandExecutionError(f"Multiple matching upgrades: {sorted(matches)}")
+        return next(iter(matches.values()), None)
+
+    @staticmethod
+    def validate_recovered_options(upgrade, payload):
+        """Verify requested options against fields returned by the upgrade detail API."""
+
+        def confirm(actual, expected, path):
+            if isinstance(expected, dict):
+                for field, value in expected.items():
+                    confirm((actual or {}).get(field), value, f"{path}.{field}")
+            elif actual != expected:
+                raise CommandExecutionError(f"Cannot confirm {path} for upgrade {upgrade['id']}")
+
+        if payload.get("vcenterUpgradeUserInputSpecs"):
+            expected = dict(payload["vcenterUpgradeUserInputSpecs"][0])
+            expected.pop("resourceId")  # matched through resourceUpgradeSpecs
+            confirm(upgrade.get("vcenterUpgradeUserInputSpec"), expected, "vCenter options")
+        if payload.get("nsxtUpgradeUserInputSpecs"):
+            confirm(
+                upgrade.get("nsxtUpgradeUserInputSpec"),
+                payload["nsxtUpgradeUserInputSpecs"][0],
+                "NSX options",
+            )
+        if payload.get("resourceType") == "CLUSTER":
+            confirm(upgrade.get("parallelUpgrade"), payload["parallelUpgrade"], "parallelUpgrade")
+            actual = upgrade["resourceUpgradeSpecs"][0]
+            if actual.get("hostsToUpgrade"):
+                raise CommandExecutionError(f"Upgrade {upgrade['id']} targets a subset of hosts")
+            expected = payload["resourceUpgradeSpecs"][0]
+            confirm(
+                actual.get("esxUpgradeOptionsSpec"),
+                expected["esxUpgradeOptionsSpec"],
+                "ESX options",
+            )
+            confirm(actual.get("personalitySpec"), expected["personalitySpec"], "personalitySpec")
+
+    def find_precheck(self, upgrade_id, domain_id, bundle_id, component_type):
+        component_type = _api_component(component_type)
+        target = self._component_to_version(bundle_id, component_type)
+        release = (
+            ".".join(map(str, _version(target)[0])) if component_type == "SDDC_MANAGER" else target
+        )
+        rows = self.client.get("/v1/system/check-sets", params={"domainId": domain_id})
+        if not isinstance(rows, list):
+            raise CommandExecutionError("Malformed check-set history")
+        matches = []
+        for row in rows:
+            meta = row.get("metadata") or {}
+            if meta.get("upgradeId") != upgrade_id:
+                continue
+            resources = meta.get("resources") or []
+            if not resources and not upgrade_id and meta.get("targetVersion") in {release, target}:
+                raise CommandExecutionError(
+                    f"Cannot confirm resource for check set {row.get('id')}"
+                )
+            if upgrade_id and not resources and meta.get("targetVersion") == target:
+                matches.append(row)
+                continue
+            if not any(
+                r.get("type") == component_type
+                and r.get("domainId") == domain_id
+                and r.get("targetVersion") == target
+                for r in resources
+            ):
+                continue
+            matches.append(row)
+        if not matches:
+            return None
+        # A retry after remediation supersedes a failed check.
+        newest = max(row.get("timestamp") or 0 for row in matches)
+        latest = [row for row in matches if (row.get("timestamp") or 0) == newest]
+        if len(latest) != 1:
+            raise CommandExecutionError("Multiple matching check sets have the same timestamp")
+        return _id(latest[0].get("id"), "check_set_id")
+
+    def find_personality(self, image_name):
+        rows = self.client.elements("/v1/personalities")
+        matches = [row for row in rows if row.get("personalityName") == image_name]
+        if len(matches) > 1:
+            raise CommandExecutionError(f"Multiple personalities named {image_name}")
+        return _id(matches[0].get("personalityId"), "personality_id") if matches else None
+
+    def personality_upload_task(self, image_name):
+        # LCM personality upload tasks have no resource association. Their generated
+        # display name contains the uploaded personality name as the final argument.
+        tasks = self.client.elements("/v1/tasks", {"type": "PERSONALITY_UPLOAD"})
+        matches = []
+        for task in tasks:
+            if task.get("type") != "PERSONALITY_UPLOAD":
+                continue
+            name = str(task.get("name") or "").split()
+            if name and name[-1] == image_name:
+                matches.append(task)
+            elif task.get("status") in {"IN_PROGRESS", "PENDING", "QUEUED"} and (
+                not name or name[-1] == task.get("id")
+            ):
+                raise CommandExecutionError(
+                    f"Cannot identify personality upload task {task.get('id')}"
+                )
+        if len(matches) > 1:
+            raise CommandExecutionError(f"Multiple upload tasks for personality {image_name}")
+        return matches[0] if matches else None
+
     def import_host_personality(self, image_name, vcenter_id, cluster_id):
         """Import the cluster's committed vLCM image and return its personality ID."""
         path = "/v1/personalities"
-        task = self.client.post(
-            path,
-            {
-                "name": image_name,
-                "uploadMode": "REFERRED",
-                "uploadSpecReferredMode": {"vCenterId": vcenter_id, "clusterId": cluster_id},
-            },
-        )
+        task = self.personality_upload_task(image_name)
+        if not task:
+            self.ensure_resource_idle(cluster_id)
+            task = self.client.post(
+                path,
+                {
+                    "name": image_name,
+                    "uploadMode": "REFERRED",
+                    "uploadSpecReferredMode": {"vCenterId": vcenter_id, "clusterId": cluster_id},
+                },
+            )
         self.client.wait_task(_id(task.get("id"), "personality import task ID"), 900, 10)
         personalities = self.client.elements(path, {"personalityName": image_name})
         matches = [
@@ -680,10 +926,9 @@ class VcfUpgradeProvider:
     def _component_to_version(self, bundle_id, component_type):
         component_type = _api_component(component_type)
         b = self.client.get(f"/v1/bundles/{_id(bundle_id, 'bundle_id')}")
-        for c in b.get("components", []):
-            if component_type in {c.get("type"), c.get("softwareType")}:
-                if c.get("toVersion"):
-                    return c["toVersion"]
+        versions = {c.get("toVersion") for c in _matching_components(b, component_type, "PATCH")}
+        if len(versions) == 1 and None not in versions:
+            return versions.pop()
         raise CommandExecutionError(
             f"Bundle {bundle_id} has no {component_type} component target version"
         )
@@ -697,6 +942,10 @@ class VcfUpgradeProvider:
                 for x in self.client.elements("/v1/sddc-managers")
                 if (x.get("domain") or {}).get("id") == domain_id
             ]
+            if len(managers) > 1:
+                raise CommandExecutionError(
+                    f"Ambiguous SDDC Manager precheck resources in domain {domain_id}"
+                )
             rid = managers[0].get("fqdn") if managers else None
             if not rid:
                 raise CommandExecutionError(
@@ -709,6 +958,10 @@ class VcfUpgradeProvider:
             rid = (d.get("nsxtCluster") or {}).get("vipFqdn")
         elif component_type == "VCENTER":
             vcs = d.get("vcenters") or []
+            if len(vcs) > 1:
+                raise CommandExecutionError(
+                    f"Ambiguous vCenter precheck resources in domain {domain_id}"
+                )
             rid = vcs[0].get("fqdn") if vcs else None
         else:
             raise CommandExecutionError(
@@ -768,14 +1021,30 @@ class VcfUpgradeProvider:
             # LCM looks up the VCF release in the manifest using this field.
             release_parts, _ = _version(to_version)
             target_release = ".".join(map(str, release_parts))
-        metadata = {"targetVersion": target_release}
-        payload = {"queryId": query_id, "resources": trigger_resources, "metadata": metadata}
+        metadata = {
+            "targetVersion": target_release,
+            "resources": [
+                {
+                    "type": component_type,
+                    "domainId": domain_id,
+                    "targetVersion": to_version,
+                    "id": resource["resourceId"],
+                }
+                for resource in trigger_resources
+                if resource.get("resourceType") == component_type
+            ],
+        }
+        payload = {
+            "queryId": query_id,
+            "resources": trigger_resources,
+            "metadata": metadata,
+        }
         # SDDC Manager upgrades cannot be drafted, so their precheck runs before any
         # upgrade exists and there is no upgradeId to attach.
-        if upgrade_id and component_type == "HOST":
+        if upgrade_id:
             metadata["upgradeId"] = upgrade_id
-        elif upgrade_id:
-            payload["contextVariables"] = {"upgradeId": upgrade_id}
+            if component_type != "HOST":
+                payload["contextVariables"] = {"upgradeId": upgrade_id}
         run = self.client.post("/v1/system/check-sets", payload)
         check_set_id = run.get("id")
         if not check_set_id:
@@ -834,7 +1103,7 @@ class VcfUpgradeProvider:
         issues = []
         if vr is not None:
             self._flatten_issues(vr, issues)
-        failed = status in FAIL_UPGRADE
+        failed = status in FAIL_UPGRADE | {"TIMED_OUT"}
         failed = failed or any(i.get("severity") == "ERROR" for i in issues)
         failed = failed or any(
             (x.get("criticalGapsCount") or 0) > 0 or (x.get("errorValidationsCount") or 0) > 0
@@ -842,10 +1111,9 @@ class VcfUpgradeProvider:
         )
         # A running response may already contain partial results. A terminal success
         # without a validation artifact is not evidence that the checks passed.
-        finished = failed or (
-            vr is not None and status not in {"IN_PROGRESS", "PENDING", "RUNNING"}
-        )
-        if status in SUCCESS_UPGRADE and vr is None:
+        success = status in SUCCESS_UPGRADE | {"COMPLETED"}
+        finished = failed or (success and vr is not None)
+        if success and vr is None:
             failed = finished = True
         return {
             "checkSetId": check_set_id,

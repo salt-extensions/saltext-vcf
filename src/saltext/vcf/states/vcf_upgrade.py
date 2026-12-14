@@ -37,7 +37,7 @@ def bundle_downloaded(name, **kwargs):
 
 
 def upgrade_created(name, **kwargs):
-    """Ensure a checkpointed upgrade exists; SDDC Manager creation can self-start."""
+    """Ensure a matching upgrade exists; SDDC Manager creation can self-start."""
     return _call(name, "vcf_upgrade.create_upgrade", **kwargs)
 
 
@@ -71,7 +71,7 @@ def sequence_completed(name, **kwargs):
 
 
 def host_image_imported(name, **kwargs):
-    """Create the vCenter image and checkpoint the imported personality ID."""
+    """Create the vCenter image and resolve the imported personality ID."""
     return _call(name, "vcf_upgrade.run", stage="image", **kwargs)
 
 

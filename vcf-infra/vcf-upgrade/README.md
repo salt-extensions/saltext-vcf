@@ -77,9 +77,7 @@ each cluster discovered at runtime.
 
 ## Rerun and skipping
 
-Rerun the same state to resume. Every component (and every `HOST` cluster) has its own
-checkpoint, `<cachedir>/<host>-<type>[-<cluster>]-<target>.json`, or `<checkpoint_file>.<slug>`
-when `checkpoint_file` is set. Per component, the run:
+Rerun the same state to resume. SDDC Manager supplies the current progress for each component and HOST cluster. The run
 
 - skips a component that has no `sequence` entry ("not configured");
 - skips a component with no matching upgrade bundle in the depot
@@ -88,26 +86,17 @@ when `checkpoint_file` is set. Per component, the run:
 - skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
   `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed;
 - skips `NSX_EDGE` when SDDC Manager upgrade history confirms a completed domain-wide NSX
-  datapath upgrade for the selected bundle, even from another minion. HCX reruns rely on
-  their checkpoint;
-- resumes an interrupted component from its checkpoint, and only verifies a finished one.
+  datapath upgrade for the selected bundle, even from another minion;
+- resumes an existing upgrade for the same resource and bundle and verifies a finished one.
 
-A skipped component never blocks the next one: the run moves on in the fixed order.
-
-For hosts, reruns reuse the imported personality ID from the cluster checkpoint.
-If an image submission was interrupted, check the named image in vCenter and SDDC
-Manager before reconciling the checkpoint. A checkpoint for a host draft created
-with a pillar personality belongs to the earlier workflow. Resolve that draft
-in SDDC Manager before starting a new image-based upgrade for the same cluster.
+For hosts, reruns look up the imported personality by its name derived from the domain,
+cluster and target. Resolve ambiguous upgrade or personality records in SDDC Manager.
 
 ## Target build
 
-`target_build` (or `target_version`) is optional per entry. When omitted, the newest upgrade
-bundle for that component in the depot is used after the online depot sync. The default
-checkpoint is named `<host>-<type>-<target-build>.json` using the resolved bundle version.
-Host upgrades include the cluster ID before the target build. A rerun reuses the recorded
-target.
-Archive the checkpoint after confirming the upgrade has finished to pick up a newer build.
+Supply an exact `target_build` to select a particular depot build across staged calls.
+Without an explicit target the workflow first looks for a matching unfinished upgrade.
+Otherwise it selects the newest matching PATCH bundle.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.
