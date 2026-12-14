@@ -37,7 +37,7 @@ def _connection(overrides=None):
         "password": creds.get("password"),
         "protocol": protocol,
         "port": as_int(creds.get("port"), 443),
-        "verify_ssl": as_bool(creds.get("verify_ssl"), False),
+        "verify_ssl": as_bool(creds.get("verify_ssl"), True),
         "timeout": as_int(creds.get("timeout"), 300),
     }
 
@@ -165,7 +165,7 @@ def download_pak(
         ),
         verify_download_ssl=as_bool(
             (
-                pak.get("verify_download_ssl", _cfg().get("verify_download_ssl", False))
+                pak.get("verify_download_ssl", _cfg().get("verify_download_ssl", True))
                 if verify_download_ssl is None
                 else verify_download_ssl
             ),
@@ -324,7 +324,7 @@ def full_upgrade(dry_run=False, **kwargs):
             life.get("poll_interval_seconds", _cfg().get("poll_interval_seconds", 60)), 60
         ),
         verify_download_ssl=as_bool(
-            pak.get("verify_download_ssl", _cfg().get("verify_download_ssl", False)), False
+            pak.get("verify_download_ssl", _cfg().get("verify_download_ssl", True)), True
         ),
         validate_health=as_bool(
             life.get("validate_health", _cfg().get("validate_health", True)), True

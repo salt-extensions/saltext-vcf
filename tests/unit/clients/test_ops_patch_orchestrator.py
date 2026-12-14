@@ -5,7 +5,7 @@ import pytest
 from saltext.vcf.clients import ops_patch_orchestrator as mod
 from saltext.vcf.clients.ops_patch_orchestrator import OpsPatchOrchestrator
 
-PAK = "vRealizeOperationsManagerEnterprise-912025885555"
+PAK = "vRealizeOperationsManagerEnterprise-912012345678"
 
 
 class FakeProvider:

@@ -33,7 +33,7 @@ class OpsPatchProvider:
         password,
         protocol="https",
         port=443,
-        verify_ssl=False,
+        verify_ssl=True,
         timeout=300,
         logger=None,
     ):
@@ -67,7 +67,7 @@ class OpsPatchProvider:
         destination=None,
         download_dir="/tmp",
         download_timeout=1800,
-        verify_ssl=False,
+        verify_ssl=True,
         checksum=None,
         calculate_checksum=False,
     ):

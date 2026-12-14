@@ -55,7 +55,7 @@ class FleetLcmError(CommandExecutionError):
 
 class FleetLcmClient:
     def __init__(
-        self, host, ops_host, username, password, verify_ssl=False, timeout=300, logger=None
+        self, host, ops_host, username, password, verify_ssl=True, timeout=300, logger=None
     ):
         self.log = logger or logging.getLogger(__name__)
         if not host:

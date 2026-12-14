@@ -1,12 +1,12 @@
 connection:
   # Fleet Lifecycle FQDN: VCF Operations > Build > Lifecycle > VCF Management > Components
-  host: vsp-fleet.vcf.nimbus.internal
+  host: flt-fc01.example.local
   # VCF Operations FQDN; it brokers the token exchange for Fleet Lifecycle
-  ops_host: ops.vcf.nimbus.internal
+  ops_host: ops.example.com
   # VCF Operations credentials
   username: admin
   password: ""
-  verify_ssl: false
+  verify_ssl: true
 
 upgrade:
   # null selects the first available target version

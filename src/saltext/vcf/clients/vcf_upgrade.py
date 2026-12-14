@@ -220,7 +220,7 @@ class VcfUpgradeProvider:
         if len(versions) > 1:
             raise CommandExecutionError(
                 f"Multiple {component_type} bundle versions match {target_version}: {sorted(versions)}; "
-                "pass an exact build such as 9.2.0-25522192"
+                "pass an exact build such as 9.1.0-12345678"
             )
         if status is not None:
             matches = [b for b in matches if b.get("downloadStatus") == status]

@@ -2,15 +2,11 @@
 
 {% set cfg = salt['pillar.get']('mgmt-components-upgrade', default=defaults, merge=True) %}
 
-{# Resolve Vault path: check top-level RaaS pillar 'vault_path', nested 'mgmt-components-upgrade:connection:vault_path', or fallback to minion IP #}
-{% set default_vault_path = 'secret/groups/VCF_DIAGNOSTICS/salt_hosts/' ~ grains.get('fqdn_ip4', [grains['id']])[0] %}
-{% set vault_path = salt['pillar.get'](
-    'vault_path',
-    cfg.connection.get('vault_path', default_vault_path)
-) %}
-
-{# Fetch password from Vault unless explicitly set in Pillar #}
-{% if not cfg.connection.get('password') %}
+{#- Optional: read the password from Vault. Set `vault_path` (top-level pillar, or
+    `mgmt-components-upgrade:connection:vault_path`) and leave `connection:password` empty. With neither set,
+    no Vault lookup happens and the module reports the missing password. -#}
+{% set vault_path = salt['pillar.get']('vault_path', cfg.connection.get('vault_path')) %}
+{% if not cfg.connection.get('password') and vault_path %}
   {% do cfg['connection'].update({
       'password': salt['vault.read_secret'](vault_path, 'password')
   }) %}
