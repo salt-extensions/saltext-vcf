@@ -25,9 +25,9 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 A component starts only when the previous component's SLS fully succeeded; the first failure
 stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.vcenter`.
 
-The formula defaults to the full sequence in the table and syncs the online depot. Use
-`saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
-`target_build`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
+The formula defaults to the full sequence in the table, sets `target_version: latest`,
+and syncs the online depot. Use `saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
+`target_version`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
 a `sequence` selects just that component. The selected build must already be
 visible in the depot during validation.
 
@@ -136,11 +136,13 @@ Rerun the same state to resume. SDDC Manager supplies the current progress for e
 For hosts, reruns look up the imported personality by its name derived from the domain,
 cluster and target. Resolve ambiguous upgrade or personality records in SDDC Manager.
 
-## Target build
+## Target version
 
-Supply an exact `target_build` or explicitly set `target_build: latest` for each
-requested component. With `latest`, the workflow resumes a matching unfinished
-upgrade or selects the newest matching PATCH bundle. Set `domain_name` or `domain_id`
+The formula's shared `target_version` defaults to `latest`. Supply an exact version
+and build in `target_version` in the enclosing configuration or in each requested component
+to override it. Entries without a target inherit
+the enclosing target; an entry's target overrides it. With `latest`, the workflow resumes
+a matching unfinished upgrade or selects the newest matching PATCH bundle. Set `domain_name` or `domain_id`
 in the existing upgrade spec or sequence entry. Entries with either key use their
 own selector. Other entries inherit the selector from `vcf_upgrade`.
 Set `schedule_for_later: false` to approve immediate execution, or

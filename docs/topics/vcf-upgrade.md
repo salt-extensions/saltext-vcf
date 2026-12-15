@@ -25,10 +25,10 @@ saltext.vcf:
     verify_ssl: true
   vcf_upgrade:
     # Illustrative value: replace with a discovered, supported exact build.
-    target_build: "9.1.0-12345678"
+    target_version: "9.1.0-12345678"
     component_type: SDDC_MANAGER
     domain_name: example-management-domain
-    schedule_for_later: false # Explicitly approve immediate execution
+    schedule_for_later: false # Immediate execution
     lifecycle:
       bundle_timeout_seconds: 14400
       precheck_timeout_seconds: 7200
@@ -42,19 +42,39 @@ under the common `saltext.vcf:vcf_upgrade` key. Wherever the upgrade spec accept
 `domain_id`, it also accepts `domain_name` in the same mapping. Use the exact name
 shown in SDDC Manager. `domain_id` wins when both keys are set in the same mapping.
 Set `target_version=latest` in a
-call or `target_build: latest` in pillar to select the newest matching depot
+call or `target_version: latest` in pillar to select the newest matching depot
 bundle. A workflow resumes a matching unfinished upgrade before selecting a new
-bundle. An omitted target fails validation.
+bundle. An omitted target fails validation in direct Python calls; the formula
+supplies `latest` from its defaults when no target is configured.
 
-## Discover, preview, and execute
+## Discover available versions
+
+With the SDDC Manager connection configured, list newer compatible release
+candidates for the selected component and domain:
 
 ```bash
-salt-call vcf_upgrade.list_target_versions VCENTER min_bump=ANY
-salt-call vcf_upgrade.list_bundle_builds 9.1.0.0 SDDC_MANAGER PATCH
-salt-call vcf_upgrade.run dry_run=true
-salt-call state.single vcf_upgrade.upgraded name=management-upgrade test=true
-salt-call state.single vcf_upgrade.upgraded name=management-upgrade
+salt-call vcf_upgrade.list_target_versions SDDC_MANAGER \
+  domain_name=example-management-domain
 ```
+
+Choose a returned release and list its exact PATCH bundle versions. The release
+below is illustrative; replace it with the release you want to inspect:
+
+```bash
+salt-call vcf_upgrade.list_bundle_builds 9.1.0.0 SDDC_MANAGER PATCH
+```
+
+Copy the returned version/build string into `saltext.vcf:vcf_upgrade:target_version`
+or the relevant sequence entry. If the output includes `(released YYYY-MM-DD)`,
+omit that annotation:
+
+```yaml
+target_version: "<version-build returned by list_bundle_builds>"
+```
+
+Replace `SDDC_MANAGER` in both commands with `VCENTER`, `NSX_T_MANAGER`, or `HOST`
+to inspect another component. Both commands are read-only and use the existing
+SDDC Manager catalog; they do not sync the depot or download bundles.
 
 Release discovery lists compatible VCF release records that are newer than the
 current domain release, comparing the first four version components. The default
@@ -65,6 +85,16 @@ upgrade path; confirm that against the source and target release documentation.
 Pass both the component and image type to `list_bundle_builds`, `download_bundle`,
 and `plan`. Use the exact image type advertised by the depot. Upgrade workflows
 request `PATCH` for the component being upgraded.
+
+## Preview and execute
+
+After setting the selected target in pillar, preview the workflow before executing:
+
+```bash
+salt-call vcf_upgrade.run dry_run=true
+salt-call state.single vcf_upgrade.upgraded name=management-upgrade test=true
+salt-call state.single vcf_upgrade.upgraded name=management-upgrade
+```
 
 The state downloads the selected bundle, creates the upgrade, polls completion,
 and verifies inventory against the bundle's **per-component** target version.
@@ -83,9 +113,13 @@ precheck-only operation and draft creation can omit execution timing.
 ## Explicit component sequencing
 
 List the components approved for your release and environment in
-`saltext.vcf:vcf_upgrade:sequence`. Supply each component's exact build or
-`latest`, along with its execution timing. A sequence entry with either `domain_id`
-or `domain_name` uses its own selector. Entries with neither inherit the selector
+`saltext.vcf:vcf_upgrade:sequence`. The formula retains its default full sequence
+and sets the shared `target_version` to `latest` to preserve its existing behavior.
+Direct Python calls still require a target through arguments or pillar.
+Supply an exact build or `latest` in the enclosing upgrade configuration or
+in each entry, along with execution timing. Entries without a target inherit
+the enclosing target; an entry's target overrides it. A sequence entry with either
+`domain_id` or `domain_name` uses its own selector. Entries with neither inherit the selector
 from `vcf_upgrade`.
 
 ```yaml
@@ -94,17 +128,17 @@ saltext.vcf:
     domain_id: REPLACE_SDDC_MANAGER_DOMAIN_UUID
     sequence:
       - type: NSX_T_MANAGER
-        target_build: "9.1.0-12345678"
+        target_version: "9.1.0-12345678"
         schedule_for_later: false
         options:
           nsx_mp_upgrade: true
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
         domain_name: example-workload-domain
-        target_build: "9.1.0-12345678"
+        target_version: "9.1.0-12345678"
         schedule_for_later: false
       - type: HOST
-        target_build: "9.1.0-12345678"
+        target_version: "9.1.0-12345678"
         schedule_for_later: false
         clusters:
           - name: management

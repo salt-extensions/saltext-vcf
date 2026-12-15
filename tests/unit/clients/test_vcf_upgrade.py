@@ -626,10 +626,10 @@ def test_postcondition_checks_component_build(provider):
     )
 
 
-def _approved_components(components, build):
+def _approved_components(components, target_version):
     return [
         {
-            "target_build": build,
+            "target_version": target_version,
             "schedule_for_later": False,
             **({"type": spec} if isinstance(spec, str) else spec),
         }
@@ -956,6 +956,48 @@ def test_missing_target_fails_even_with_skip(workflow):
     provider.find_bundle.assert_not_called()
     provider.active_bundle.assert_not_called()
     provider.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
+def test_run_sequence_inherits_shared_target(workflow, monkeypatch, target):
+    orch, provider = workflow
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(
+        execution,
+        "_u",
+        lambda: {
+            "domain_id": "domain-1",
+            "target_version": target,
+            "sequence": [
+                {"type": "SDDC_MANAGER", "schedule_for_later": False},
+                {"type": "VCENTER", "target_version": "9.2.0-456", "schedule_for_later": False},
+            ],
+        },
+    )
+    execution.run_sequence(dry_run=True)
+    assert [call.args[:2] for call in provider.find_bundle.call_args_list] == [
+        ("SDDC_MANAGER", target),
+        ("VCENTER", "9.2.0-456"),
+    ]
+    provider.create_upgrade.assert_not_called()
+
+
+def test_expanded_host_clusters_inherit_shared_target(workflow):
+    orch, _ = workflow
+    expanded = orch._expand(
+        [
+            {
+                "type": "HOST",
+                "clusters": [
+                    {"cluster_id": cluster, "personality_id": "image-1"}
+                    for cluster in ("cluster-1", "cluster-2")
+                ],
+            }
+        ],
+        "9.1.0-123",
+        "domain-1",
+    )
+    assert [entry["target_version"] for entry in expanded] == ["9.1.0-123", "9.1.0-123"]
 
 
 @pytest.mark.parametrize("component", orchestration.COMPONENT_ORDER)
@@ -1513,13 +1555,13 @@ def test_same_type_entries_keep_their_given_order(workflow):
         [
             {
                 "type": "HOST",
-                "target_build": "9.1.0-123",
+                "target_version": "9.1.0-123",
                 "clusters": [
                     {"cluster_id": "c2", "personality_id": "p"},
                     {"cluster_id": "c1", "personality_id": "p"},
                 ],
             },
-            {"type": "SDDC_MANAGER", "target_build": "9.1.0-123"},
+            {"type": "SDDC_MANAGER", "target_version": "9.1.0-123"},
         ],
         None,
         "domain-1",
@@ -1650,7 +1692,7 @@ def test_execution_run_is_wired_to_workflow(monkeypatch, workflow):
         execution,
         "_u",
         lambda: {
-            "target_build": "9.1.0-123",
+            "target_version": "9.1.0-123",
             "domain_id": "domain-1",
             "schedule_for_later": False,
         },
@@ -1982,7 +2024,7 @@ def test_standalone_draft_creation_and_execution_accept_shared_domain_name(workf
     provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
     monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
     monkeypatch.setattr(
-        execution, "_u", lambda: {"domain_name": "workload", "target_build": "9.1.0-123"}
+        execution, "_u", lambda: {"domain_name": "workload", "target_version": "9.1.0-123"}
     )
     execution.create_upgrade("VCENTER")
     assert provider.create_upgrade.call_args.kwargs["domain_id"] == "d1"
@@ -2125,7 +2167,7 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
                         }
                     }
                 },
-                "vcf_upgrade": {"target_build": "9.1.0-123"},
+                "vcf_upgrade": {"target_version": "9.1.0-123"},
             }
         },
         "cachedir": "/tmp/salt-cache",
@@ -2133,7 +2175,7 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
     monkeypatch.setattr(execution, "__opts__", opts, raising=False)
     assert execution._provider().client.base_url == "https://default.test:443"
     assert execution._provider(profile="other").client.base_url == "https://other.test:8443"
-    assert execution._u()["target_build"] == "9.1.0-123"
+    assert execution._u()["target_version"] == "9.1.0-123"
     assert execution._orch().provider.client.base_url
 
 
@@ -2559,13 +2601,13 @@ def test_host_cluster_lock_covers_discovery(workflow, monkeypatch):
     "entries,domain,match",
     [
         (
-            [{"type": "SDDC_MANAGER", "target_build": "9.1.0"}],
+            [{"type": "SDDC_MANAGER", "target_version": "9.1.0"}],
             "d",
             "exact target build",
         ),
-        ([{"type": "SDDC_MANAGER", "target_build": "9.1.0-123"}], None, "domain_id"),
+        ([{"type": "SDDC_MANAGER", "target_version": "9.1.0-123"}], None, "domain_id"),
         (
-            [{"type": "SDDC_MANAGER", "target_build": "9.1.0-123"}],
+            [{"type": "SDDC_MANAGER", "target_version": "9.1.0-123"}],
             "d",
             "approve execution",
         ),
@@ -2573,12 +2615,12 @@ def test_host_cluster_lock_covers_discovery(workflow, monkeypatch):
             [
                 {
                     "type": "SDDC_MANAGER",
-                    "target_build": "9.1.0-123",
+                    "target_version": "9.1.0-123",
                     "schedule_for_later": False,
                 },
                 {
                     "type": "VCENTER",
-                    "target_build": "9.1.0-123",
+                    "target_version": "9.1.0-123",
                     "schedule_for_later": True,
                 },
             ],
@@ -2589,10 +2631,10 @@ def test_host_cluster_lock_covers_discovery(workflow, monkeypatch):
             [
                 {
                     "type": "SDDC_MANAGER",
-                    "target_build": "9.1.0-123",
+                    "target_version": "9.1.0-123",
                     "schedule_for_later": False,
                 },
-                {"type": "VCENTER", "schedule_for_later": False},
+                {"type": "VCENTER", "target_version": "", "schedule_for_later": False},
             ],
             "d",
             "exact target build",
@@ -2643,7 +2685,7 @@ def test_past_scheduled_upgrade_can_resume_but_cannot_submit(workflow):
     orch, provider = workflow
     entry = {
         "type": "SDDC_MANAGER",
-        "target_build": "9.1.0-123",
+        "target_version": "9.1.0-123",
         "schedule_for_later": True,
         "scheduled_timestamp": "2000-01-01T00:00:00Z",
     }
@@ -2736,12 +2778,11 @@ def test_component_sls_preserves_explicit_target_and_immediate_execution(
     )
     rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(
         config={
-            "target_build": None,
             "target_version": None,
             "profile": None,
             **pillar,
         },
-        entries={"VCENTER": [{"target_build": target, "schedule_for_later": False, **entry}]},
+        entries={"VCENTER": [{"target_version": target, "schedule_for_later": False, **entry}]},
         opts={"id": "test-minion"},
         salt={"saltutil.running": lambda: []},
     )
@@ -2756,3 +2797,104 @@ def test_component_sls_preserves_explicit_target_and_immediate_execution(
     progress = low["notify-vcf-upgrade-vcenter-validate"]["event.send"]
     details = next(item["data"]["details"] for item in progress if "data" in item)
     assert details == f"Domain: {domain_id or domain_name} | Target: {target}"
+
+
+@pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
+def test_component_sls_inherits_shared_target_in_multi_component_sequence(target):
+    root = Path(__file__).resolve().parents[3] / "vcf-infra" / "vcf-upgrade"
+    environment = jinja2.Environment(
+        loader=jinja2.DictLoader(
+            {
+                "vcf-upgrade/map.jinja": "{% set cfg = config %}{% set by_type = entries %}",
+                "vcf-upgrade/component.jinja": (root / "component.jinja").read_text(),
+                "vcf-upgrade/vcenter.sls": (root / "vcenter.sls").read_text(),
+            }
+        )
+    )
+    rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(
+        config={"target_version": target, "profile": None},
+        entries={"SDDC_MANAGER": [{"type": "SDDC_MANAGER"}], "VCENTER": [{}]},
+        opts={"id": "test-minion"},
+        salt={"saltutil.running": lambda: []},
+    )
+    upgrade = yaml.safe_load(rendered)["vcf-upgrade-vcenter-upgrade"][
+        "vcf_upgrade.component_upgraded"
+    ]
+    assert {"target_version": target} in upgrade
+
+
+def _formula_environment(upgrade):
+    root = Path(__file__).resolve().parents[3] / "vcf-infra" / "vcf-upgrade"
+    defaults = yaml.safe_load((root / "defaults.yaml").read_text())
+    # Supply import_yaml's parsed defaults while exercising the actual map logic.
+    source = (
+        (root / "map.jinja")
+        .read_text()
+        .replace(
+            '{% import_yaml "vcf-upgrade/defaults.yaml" as defaults %}',
+            "{% set defaults = formula_defaults %}",
+        )
+    )
+    environment = jinja2.Environment(
+        extensions=["jinja2.ext.do"],
+        loader=jinja2.DictLoader(
+            {
+                "vcf-upgrade/map.jinja": source,
+                "vcf-upgrade/component.jinja": (root / "component.jinja").read_text(),
+                "vcf-upgrade/vcenter.sls": (root / "vcenter.sls").read_text(),
+            }
+        ),
+    )
+
+    def pillar_get(key, default=None, merge=False):
+        if key == "saltext.vcf":
+            return {"vcf_upgrade": upgrade}
+        assert key == "saltext.vcf:vcf_upgrade"
+        return {**(default or {}), **upgrade}
+
+    return environment, {
+        "formula_defaults": defaults,
+        "salt": {
+            "pillar.get": pillar_get,
+            "saltutil.running": lambda: [],
+        },
+        "opts": {"id": "test-minion"},
+    }
+
+
+@pytest.mark.parametrize(
+    "upgrade,expected,target",
+    [
+        ({}, {component: 1 for component in orchestration.COMPONENT_ORDER}, "latest"),
+        ({"component_type": "VCENTER"}, {"VCENTER": 1}, "latest"),
+        (
+            {"sequence": [{"type": "SDDC_MANAGER"}, {"type": "VCENTER"}]},
+            {"SDDC_MANAGER": 1, "VCENTER": 1},
+            "latest",
+        ),
+        (
+            {"component_type": "VCENTER", "target_version": "9.1.0-123"},
+            {"VCENTER": 1},
+            "9.1.0-123",
+        ),
+        (
+            {
+                "target_version": "9.1.0-123",
+                "sequence": [{"type": "VCENTER", "target_version": "9.2.0-456"}],
+            },
+            {"VCENTER": 1},
+            "9.2.0-456",
+        ),
+    ],
+)
+def test_formula_preserves_default_sequence_and_target_overrides(upgrade, expected, target):
+    environment, context = _formula_environment(upgrade)
+    rendered = environment.from_string(
+        '{% from "vcf-upgrade/map.jinja" import by_type with context %}{{ by_type | tojson }}'
+    ).render(**context)
+    assert {key: len(entries) for key, entries in json.loads(rendered).items()} == expected
+    rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(**context)
+    arguments = yaml.safe_load(rendered)["vcf-upgrade-vcenter-upgrade"][
+        "vcf_upgrade.component_upgraded"
+    ]
+    assert {"target_version": target} in arguments

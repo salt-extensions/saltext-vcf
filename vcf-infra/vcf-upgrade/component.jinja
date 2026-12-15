@@ -16,14 +16,14 @@
 {% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
 
 {% macro args(item, ctype, selector) %}
-    {% set entry_build = item.entry.get('target_build', item.entry.get('target_version')) %}
-    {% if entry_build is none and (by_type.values() | map('length') | sum) > 1 %}
-    {%   set entry_build = '' %}
+    {% set target_version = item.entry.get('target_version') %}
+    {% if target_version is none %}
+    {%   set target_version = cfg.target_version %}
     {% endif %}
     {% if not item.get('discover') %}
     - component_type: {{ ctype | tojson }}
     {% endif %}
-    - target_version: {{ entry_build | tojson }}
+    - target_version: {{ target_version | tojson }}
     - domain_id: {{ selector.get('domain_id') | tojson }}
     - domain_name: {{ selector.get('domain_name') | tojson }}
     - options: {{ item.options | tojson }}
@@ -113,7 +113,7 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 {% set last = namespace(id='notify-vcf-upgrade-' ~ slug ~ '-gate', mod='event') %}
 {% for item in entries %}
 {%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
-{%   set target_ver = item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version %}
+{%   set target_ver = item.entry.get('target_version') if item.entry.get('target_version') is not none else cfg.target_version %}
 {%   set selector = item.entry if item.entry.get('domain_id') is not none or item.entry.get('domain_name') is not none else cfg %}
 {%   set domain = selector.get('domain_id') if selector.get('domain_id') is not none else selector.get('domain_name') %}
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}

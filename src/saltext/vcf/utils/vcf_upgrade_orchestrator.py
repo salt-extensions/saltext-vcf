@@ -18,7 +18,6 @@ from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
-from saltext.vcf.clients.vcf_upgrade import select_build
 from saltext.vcf.clients.vcf_upgrade import validate_schedule
 from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
@@ -367,8 +366,8 @@ class VcfUpgradeOrchestrator:
             if spec["name"] in keys:
                 raise CommandExecutionError("Sequence component names must be unique")
             keys.add(spec["name"])
-            target = select_build(spec.get("target_build"), spec.get("target_version"))
-            if target is None and len(expanded) == 1:
+            target = spec.get("target_version")
+            if target is None:
                 target = target_version
             spec["target_version"] = validate_target_version(target)
             entry_domain_id = spec.get("domain_id")

@@ -10,7 +10,6 @@ from saltext.vcf.clients import cluster_config_software
 from saltext.vcf.clients import esxi_vlcm
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _version
-from saltext.vcf.clients.vcf_upgrade import select_build
 from saltext.vcf.clients.vcf_upgrade import validate_schedule
 from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils import vcenter
@@ -56,7 +55,7 @@ def _domain_selector(cfg, domain_id, domain_name):
 def _target(value, cfg):
     if value is not None:
         return validate_target_version(value)
-    return select_build(cfg.get("target_build"), cfg.get("target_version"))
+    return cfg.get("target_version")
 
 
 def _schedule(schedule, timestamp, cfg):
@@ -81,18 +80,22 @@ def _esx_release_and_build(version):
 
 
 def _host_image_version(requested, target, profile):
-    target_release, target_build = _esx_release_and_build(target)
+    target_release, target_build_number = _esx_release_and_build(target)
     if requested is not None:
         if not isinstance(requested, str) or not requested.strip():
             raise CommandExecutionError("esx_version must be a vCenter depot version string")
         release, build = _esx_release_and_build(requested)
-        if not build or release != target_release or (target_build and build != target_build):
+        if (
+            not build
+            or release != target_release
+            or (target_build_number and build != target_build_number)
+        ):
             raise CommandExecutionError(
                 "esx_version must match the selected HOST bundle's ESXi build"
             )
         return requested
 
-    if not target_build:
+    if not target_build_number:
         raise CommandExecutionError(
             f"HOST bundle ESXi version {target} has no build number; set esx_version explicitly"
         )
@@ -102,7 +105,7 @@ def _host_image_version(requested, target, profile):
         if not isinstance(version, str):
             continue
         try:
-            if _esx_release_and_build(version) == (target_release, target_build):
+            if _esx_release_and_build(version) == (target_release, target_build_number):
                 matches.add(version)
         except CommandExecutionError:
             continue

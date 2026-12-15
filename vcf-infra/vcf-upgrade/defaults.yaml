@@ -1,8 +1,7 @@
 # Read SDDC Manager and vCenter connections from saltext.vcf pillar.
-# Supply an exact build or explicitly select latest, and specify the domain ID or name.
+# Defaults to latest; override with an exact build and specify the domain ID or name.
 component_type: null
-target_version: null
-target_build: null
+target_version: latest
 domain_id: null
 domain_name: null
 profile: null

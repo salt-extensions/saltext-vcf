@@ -107,7 +107,7 @@ Leave `verify_ssl` true unless the appliance uses a certificate your minion does
 
 ## 6. Find the exact bundle build
 
-Set `target_build` to an exact `<release>-<build>` from the catalog or explicitly set it to `latest`.
+Set `target_version` to an exact `<release>-<build>` from the catalog or explicitly set it to `latest`.
 A build number belongs to one
 release, so `9.2.0-12345678` does not exist if the catalog lists `9.1.2-12345678`.
 
@@ -140,7 +140,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
     "vcf_upgrade": {
       "depot": {"type": "online"},
       "component_type": "<COMPONENT>",
-      "target_build": "<release>-<build>",
+      "target_version": "<release>-<build>",
       "domain_id": "<SDDC Manager domain UUID>",
       "schedule_for_later": false
     }
@@ -170,14 +170,14 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
       "depot": {"type": "online"},
       "domain_id": "<SDDC Manager domain UUID>",
       "sequence": [
-        {"type": "SDDC_MANAGER",  "target_build": "<release>-<build>", "schedule_for_later": false},
-        {"type": "HCX",           "target_build": "<release>-<build>", "schedule_for_later": false},
-        {"type": "NSX_T_MANAGER", "target_build": "<release>-<build>", "schedule_for_later": false,
+        {"type": "SDDC_MANAGER",  "target_version": "<release>-<build>", "schedule_for_later": false},
+        {"type": "HCX",           "target_version": "<release>-<build>", "schedule_for_later": false},
+        {"type": "NSX_T_MANAGER", "target_version": "<release>-<build>", "schedule_for_later": false,
          "options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}},
-        {"type": "VCENTER",       "target_build": "<release>-<build>", "schedule_for_later": false},
-        {"type": "HOST",          "target_build": "<release>-<build>", "schedule_for_later": false,
+        {"type": "VCENTER",       "target_version": "<release>-<build>", "schedule_for_later": false},
+        {"type": "HOST",          "target_version": "<release>-<build>", "schedule_for_later": false,
          "clusters": [{"cluster_id": "<SDDC Manager cluster UUID>"}]},
-        {"type": "NSX_EDGE",      "target_build": "<release>-<build>", "schedule_for_later": false}
+        {"type": "NSX_EDGE",      "target_version": "<release>-<build>", "schedule_for_later": false}
       ]
     }
   }
@@ -186,7 +186,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 
 - **`NSX_EDGE` must run after the ESX host upgrade.** SDDC Manager keeps the NSX datapath (Edge)
   phase `PENDING` until the hosts are upgraded; submitting it earlier fails with
-  `UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE`. Use the same NSX `target_build` as `NSX_T_MANAGER`. When run
+  `UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE`. Use the same NSX `target_version` as `NSX_T_MANAGER`. When run
   on its own, check that `GET /v1/upgradables/domains/<domain-id>` shows `NSX_T_DATAPLANE` as
   `AVAILABLE` first.
 - `cluster_id` is the SDDC Manager cluster ID from `GET /v1/clusters`, not the vCenter `domain-c9` ID.

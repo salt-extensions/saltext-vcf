@@ -63,16 +63,6 @@ def validate_target_version(value):
     return value
 
 
-def select_build(build, version):
-    if build is not None and version is not None:
-        build, version = validate_target_version(build), validate_target_version(version)
-        if build != version and (
-            "latest" in (build, version) or _version(build) != _version(version)
-        ):
-            raise CommandExecutionError("Conflicting target_build and target_version")
-    return version if build is None else build
-
-
 def validate_schedule(schedule, timestamp, *, required=False, future=False):
     if schedule is None:
         if required or timestamp is not None:
@@ -103,9 +93,11 @@ def _triplet(value):
 def _version_match(target, bundle_version):
     if not target:
         return True
-    target_parts, target_build = _version(target)
+    target_parts, target_build_number = _version(target)
     bundle_parts, bundle_build = _version(bundle_version)
-    return target_parts == bundle_parts and (target_build is None or target_build == bundle_build)
+    return target_parts == bundle_parts and (
+        target_build_number is None or target_build_number == bundle_build
+    )
 
 
 def _component(value):
