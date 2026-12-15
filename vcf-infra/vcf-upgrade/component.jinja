@@ -24,7 +24,7 @@
     - domain_id: {{ cfg.get('domain_id') | tojson }}
     - domain_name: {{ cfg.get('domain_name') | tojson }}
     - options: {{ item.options | tojson }}
-    {% if ctype == 'HOST' %}
+    {% if ctype == 'HOST' and item.get('host_image') is not none %}
     - host_image: {{ item.host_image | tojson }}
     {% endif %}
     {% if item.entry.get('draft_mode') is not none %}
@@ -77,16 +77,28 @@ notify-vcf-upgrade-{{ slug }}-gate:
 {% for entry in by_type.get(ctype, []) %}
 {%   if ctype == 'HOST' %}
 {%     set clusters = entry.get('clusters') or [] %}
-{%     set option_cluster = (entry.get('options') or {}).get('cluster_id') %}
-{%     if not clusters and option_cluster %}
-{%       set clusters = [{'cluster_id': option_cluster}] %}
+{%     set option_cluster_present = (entry.get('options') or {}).get('cluster_id') is not none %}
+{%     set option_name_present = 'cluster_name' in (entry.get('options') or {}) %}
+{%     if not clusters and (option_cluster_present or option_name_present) %}
+{%       set clusters = [{'cluster_id': entry.options.cluster_id}] if option_cluster_present else [{'cluster_name': entry.options.cluster_name}] %}
 {%     endif %}
 {%     for cluster in clusters %}
 {%       set options = dict(entry.get('options') or {}) %}
-{%       set _ = options.pop('personality_id', none) %}
-{%       set _ = options.update({'cluster_id': cluster.cluster_id}) %}
-{%       set _ = entries.append({'entry': entry, 'options': options, 'suffix': cluster.cluster_id,
-                                  'host_image': {'esx_version': cluster.get('esx_version', entry.get('esx_version'))}}) %}
+{%       for pair in [('cluster_id', 'cluster_name'), ('personality_id', 'personality_name')] if entry.get('clusters') and (cluster.get(pair[0]) is not none or cluster.get(pair[1]) is not none) %}
+{%         set _ = options.pop(pair[0], none) %}{% set _ = options.pop(pair[1], none) %}
+{%       endfor %}
+{%       if cluster.get('cluster_id') is not none %}{% set _ = options.update({'cluster_id': cluster.cluster_id}) %}{% endif %}
+{%       if 'cluster_name' in cluster %}{% set _ = options.update({'cluster_name': cluster.cluster_name}) %}{% endif %}
+{%       if 'personality_id' in cluster %}{% set _ = options.update({'personality_id': cluster.personality_id}) %}{% endif %}
+{%       if 'personality_name' in cluster %}{% set _ = options.update({'personality_name': cluster.personality_name}) %}{% endif %}
+{%       if 'cluster_id' not in options and 'cluster_name' not in options %}{% set _ = options.update({'cluster_name': none}) %}{% endif %}
+{%       set cluster_id = options.get('cluster_id') %}
+{%       set cluster_label = cluster_id if cluster_id is not none else options.get('cluster_name') %}
+{%       set suffix = cluster_id if cluster_id is not none else 'named-' ~ (entries | length + 1) %}
+{%       set effective_options = dict(cfg.get('options') or {}) %}
+{%       set _ = effective_options.update(options) %}
+{%       set image = none if 'personality_id' in effective_options or 'personality_name' in effective_options else {'esx_version': cluster.get('esx_version', entry.get('esx_version'))} %}
+{%       set _ = entries.append({'entry': entry, 'options': options, 'suffix': suffix, 'cluster_label': cluster_label, 'host_image': image}) %}
 {%     else %}
 {%       set _ = entries.append({'entry': entry, 'options': entry.get('options') or {},
                                   'suffix': 'domain-' ~ loop.index, 'discover': true,
@@ -124,11 +136,11 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}
 {%   if item.get('discover') %}
 {%     set steps = [('upgrade', 'host_clusters_upgraded')] %}
-{%   elif ctype == 'HOST' %}
+{%   elif ctype == 'HOST' and item.get('host_image') is not none %}
 {%     set steps = steps[:1] + [('image', 'host_image_imported')] + steps[1:] %}
 {%   endif %}
 {%   for step, func in steps %}
-{%     set scope_label = ("Domain Entry: " ~ item.suffix) if item.get('discover') else (("Cluster: " ~ item.suffix) if item.suffix else "") %}
+{%     set scope_label = ("Domain Entry: " ~ item.suffix) if item.get('discover') else (("Cluster: " ~ (item.cluster_label or 'unset')) if ctype == 'HOST' else "") %}
 {%     set step_label = "VCF Upgrade " ~ ctype ~ " (" ~ slug ~ (", " ~ scope_label if scope_label else "") ~ "): " ~ (step | capitalize) %}
 {%     set state_key = "vcf_upgrade_|-" ~ base ~ "-" ~ step ~ "|-" ~ base ~ "-" ~ step ~ "|-" ~ func %}
 

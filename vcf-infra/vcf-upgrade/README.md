@@ -83,13 +83,27 @@ An unset value means the field is omitted; the server determines its behavior.
 | NSX_T_MANAGER | `nsx_datapath_appliance_upgrade` | `false` | Upgrade datapath appliances. At least one of management plane and datapath must be enabled. |
 | NSX_T_MANAGER | `nsx_edge_only_upgrade` | `false` | Request Edge-only upgrade where the API supports it. |
 | NSX_T_MANAGER | `nsx_host_clusters_upgrade_parallel`, `nsx_edge_clusters_upgrade_parallel` | `false` | Upgrade the respective clusters in parallel. |
-| HOST | `cluster_id`, `personality_id` | unset | Select a cluster and imported image personality. The formula normally discovers or prepares these. |
+| HOST | `cluster_id` or `cluster_name`, `personality_id` or `personality_name` | unset | Select a cluster and an existing personality. IDs take precedence over names supplied at the same level. A selector in a `clusters` item replaces both forms from the entry `options`, and entry options replace both forms from shared options. Without a personality selector the formula prepares and imports an image. |
 | HOST | `parallel_upgrade` | `true` | Request parallel upgrade. |
-| HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms`, `esx_silence_vsan_hcl_during_upgrade` | `true` | Control the corresponding ESXi upgrade options. |
+| HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms` | `true` | Control the corresponding ESXi upgrade options. |
+| HOST | `esx_enforce_hcl_validation` | `false` | Request HCL validation enforcement during ESXi remediation. |
 | HOST | `esx_pre_remediation_power_action` | `DO_NOT_CHANGE_VMS_POWER_STATE` | VM power action before remediation. |
 | HOST | `esx_upgrade_failure_action` | `RETRY` | Action on upgrade failure. |
 | HOST | `esx_upgrade_failure_retry_count`, `esx_upgrade_failure_retry_delay` | `3`, `300` | Retry count and delay passed to SDDC Manager. |
-| HOST | `esx_quick_patch_mode` | `AUTO` | Quick patch mode. |
+| HOST | `esx_quick_patch_mode` | unset | Quick patch mode; when omitted, SDDC Manager selects its behavior. |
+
+Set these under `saltext.vcf:vcf_upgrade:options` or an individual HOST
+sequence entry's `options`; entry options override shared options. For example:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    options:
+      esx_enforce_hcl_validation: false
+```
+
+The unsupported `esx_silence_vsan_hcl_during_upgrade` option is rejected.
+Explicit quick-patch modes must be returned by SDDC Manager to resume a draft.
 
 For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
 management-plane, datapath and Edge-only flags.
@@ -100,14 +114,23 @@ Omit `clusters` or leave it empty to upgrade all clusters in the selected SDDC
 Manager domain. The HOST state discovers the clusters when it runs and upgrades
 them one at a time. Set `domain_name` to the exact SDDC Manager domain name or
 set `domain_id` to its UUID. When both are set, `domain_id` takes precedence.
-To upgrade only specific clusters, list their SDDC Manager
-cluster IDs under `clusters`.
+To upgrade only specific clusters, list their SDDC Manager cluster IDs or exact
+cluster names under `clusters`, or supply a selector in `options`. Names are
+resolved within the selected domain; `cluster_id` takes precedence when both
+selectors are supplied.
 The image state reads the ESXi target from the selected HOST bundle and matches its
 build to a base image in the vCenter vLCM depot. To specify the exact depot image
 version explicitly, set the optional `esx_version` on the HOST entry or a cluster.
 Configure `saltext.vcf:vcenter` with the registered vCenter host and credentials.
 When using a profile, its vCenter connection can be configured alongside its SDDC
 Manager connection.
+
+Set `options.personality_name` to the exact name of an existing SDDC Manager
+personality, or set `options.personality_id` to its ID. When both are present,
+the ID takes precedence. The HOST state uses the selected personality without
+creating or importing an image. A missing or ambiguous name fails the state.
+SDDC Manager supports only one personality for each version. All clusters and
+hosts managed by the same SDDC Manager must share that version's personality.
 
 ```yaml
 saltext.vcf:

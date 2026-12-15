@@ -15,6 +15,7 @@ from saltext.vcf.clients.vcf_upgrade import validate_schedule
 from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils import vcenter
 from saltext.vcf.utils.vcf_upgrade_orchestrator import VcfUpgradeOrchestrator
+from saltext.vcf.utils.vcf_upgrade_orchestrator import layer_options
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import boolean
 
@@ -180,6 +181,20 @@ def _orch(**kwargs):
     )
 
 
+def get_domain_release(domain_id=None, *, domain_name=None, **kwargs):
+    """Read the domain release target currently saved in SDDC Manager.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call vcf_upgrade.get_domain_release domain_name=workload
+    """
+    provider = _provider(**kwargs)
+    domain_id = provider.resolve_domain_id(**_domain_selector(_u(), domain_id, domain_name))
+    return provider.domain_release(domain_id)
+
+
 def prepare_domain_release(
     target_release=None,
     domain_id=None,
@@ -338,10 +353,9 @@ def _single(
     domain_name=None,
 ):
     cfg = _u()
-    merged = dict(cfg.get("options") or {})
-    merged.update(options or {})
-    if host_image is not None:
-        merged.pop("personality_id", None)
+    merged = layer_options(cfg.get("options"), options)
+    if "personality_id" in merged or "personality_name" in merged:
+        host_image = None
     schedule_for_later, scheduled_timestamp = _schedule(
         schedule_for_later, scheduled_timestamp, cfg
     )
@@ -548,9 +562,11 @@ def run_host_clusters(
                 False, f"No clusters to upgrade in domain {domain_id}", clusters=[]
             )
 
-        image_settings = {"esx_version": None} if host_image is None else host_image
-        image_options = {**(cfg.get("options") or {}), **(options or {})}
-        image_options.pop("personality_id", None)
+        image_options = layer_options(cfg.get("options"), options)
+        use_existing = "personality_id" in image_options or "personality_name" in image_options
+        image_settings = None if use_existing else (
+            {"esx_version": None} if host_image is None else host_image
+        )
         preflight = [
             {
                 "name": f"HOST:{cluster_id}",
@@ -560,7 +576,7 @@ def run_host_clusters(
                 "schedule_for_later": schedule_for_later,
                 "scheduled_timestamp": scheduled_timestamp,
                 "options": {**image_options, "cluster_id": cluster_id},
-                "host_image": image_settings,
+                **({"host_image": image_settings} if image_settings is not None else {}),
                 "skip_inapplicable": True,
             }
             for cluster_id in cluster_ids
@@ -589,6 +605,13 @@ def run_host_clusters(
                 "create_only": False,
                 "locked_orch": orch,
             }
+            if use_existing:
+                upgrade = _single(stage="all", **args)
+                reason = upgrade["data"]["sequence"][0].get("reason")
+                if reason:
+                    skipped.append(f"{cluster_id} ({reason})")
+                results.append({"clusterId": cluster_id, "upgrade": upgrade, "changed": upgrade["changed"]})
+                continue
             image = _single(stage="image", **args)
             result = {
                 "clusterId": cluster_id,

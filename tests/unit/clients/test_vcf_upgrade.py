@@ -1143,7 +1143,7 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
     prepare = Mock(return_value=upload)
     monkeypatch.setattr(execution, "_orch", lambda *args, **kwargs: orch)
     monkeypatch.setattr(execution, "_prepare_host_image", prepare)
-    monkeypatch.setattr(execution, "_u", lambda: {"options": {"personality_id": "from-pillar"}})
+    monkeypatch.setattr(execution, "_u", lambda: {})
 
     def run(stage, **kwargs):
         return execution.run(
@@ -1153,7 +1153,6 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
             schedule_for_later=False,
             options={
                 "cluster_id": "cluster-1",
-                "personality_id": "old-cluster-personality",
             },
             host_image={"esx_version": "9.1.0-0.0.456"},
             skip_inapplicable=True,
@@ -1184,6 +1183,146 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
     run("report")
     assert run("image")["changed"] is False
     provider.create_upgrade.assert_called_once()
+
+
+def _host_selection(orch, provider, entry):
+    provider.client.elements.return_value = [
+        {"name": "first", "id": "id-1"},
+        {"name": "second", "id": "id-2"},
+    ]
+    provider.find_personality.side_effect = {"existing": "resolved", "custom": "custom-id"}.get
+    provider.inapplicable_reason = Mock(return_value=None)
+    provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
+    _run_sequence(orch, [{"type": "HOST", **entry}], stage="precheck")
+    created = provider.create_upgrade.call_args.kwargs
+    return created["cluster_id"], created["personality_id"]
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ({"cluster_id": "id-1", "personality_name": "existing"}, ("id-1", "resolved")),
+        ({"cluster_name": "second", "personality_id": "explicit"}, ("id-2", "explicit")),
+        (
+            {"cluster_id": "id-1", "cluster_name": "unknown", "personality_id": "explicit"},
+            ("id-1", "explicit"),
+        ),
+        (
+            {"cluster_id": "id-1", "personality_id": "explicit", "personality_name": "unknown"},
+            ("id-1", "explicit"),
+        ),
+        (
+            {
+                "cluster_id": None,
+                "cluster_name": "second",
+                "personality_id": None,
+                "personality_name": "existing",
+            },
+            ("id-2", "resolved"),
+        ),
+    ],
+)
+def test_host_selectors_reach_payload_and_id_beats_name(workflow, options, expected):
+    orch, provider = workflow
+    assert _host_selection(orch, provider, {"host_image": {}, "options": options}) == expected
+    provider.resolve_upgrade_resource.assert_called_once_with("domain-1", "HOST", expected[0])
+
+
+def test_cluster_entry_selectors_replace_inherited_selectors(workflow):
+    orch, provider = workflow
+    entry = {
+        "options": {"cluster_id": "id-1", "personality_id": "generic"},
+        "clusters": [{"cluster_name": "second", "personality_name": "custom"}],
+    }
+    assert _host_selection(orch, provider, entry) == ("id-2", "custom-id")
+
+
+@pytest.mark.parametrize(
+    "base,override,expected",
+    [
+        ({"cluster_id": "a"}, {"cluster_name": "b"}, {"cluster_name": "b"}),
+        ({"cluster_name": "a"}, {"cluster_id": "b"}, {"cluster_id": "b"}),
+        ({"personality_id": "a"}, {"personality_name": "b"}, {"personality_name": "b"}),
+        (
+            {"cluster_id": "a", "personality_name": "p"},
+            {"cluster_name": None},
+            {"cluster_id": "a", "cluster_name": None, "personality_name": "p"},
+        ),
+        (
+            {"parallel_upgrade": False},
+            {"cluster_id": "b"},
+            {"parallel_upgrade": False, "cluster_id": "b"},
+        ),
+    ],
+)
+def test_most_specific_layer_selector_replaces_inherited_forms(base, override, expected):
+    assert orchestration.layer_options(base, override) == expected
+
+
+@pytest.mark.parametrize("name", ["missing", "", " "])
+def test_missing_personality_fails_before_host_operations(workflow, name):
+    orch, provider = workflow
+    entry = {"type": "HOST", "options": {"cluster_id": "id-1", "personality_name": name}}
+    with pytest.raises(ERROR):
+        _run_sequence(orch, [entry], stage="validate")
+    provider.resolve_upgrade_resource.assert_not_called()
+
+
+def test_resolve_cluster_name_in_selected_domain(provider):
+    provider.client.elements.return_value = [
+        {"name": "first", "id": "id-1"},
+        {"name": "second", "id": "id-2"},
+    ]
+    assert provider.resolve_cluster_id("domain-1", "second") == "id-2"
+    provider.client.elements.assert_called_once_with("/v1/clusters", {"domainId": "domain-1"})
+
+
+@pytest.mark.parametrize(
+    "name,clusters",
+    [
+        ("", []),
+        ("missing", []),
+        ("dup", [{"name": "dup", "id": "a"}, {"name": "dup", "id": "b"}]),
+    ],
+)
+def test_cluster_name_must_match_one_cluster(provider, name, clusters):
+    provider.client.elements.return_value = clusters
+    with pytest.raises(ERROR):
+        provider.resolve_cluster_id("domain-1", name)
+
+
+def test_duplicate_personality_name_fails(provider):
+    provider.client.elements.return_value = [
+        {"personalityName": "desired", "personalityId": "p1"},
+        {"personalityName": "desired", "personalityId": "p2"},
+    ]
+    with pytest.raises(ERROR, match="Multiple personalities"):
+        provider.find_personality("desired")
+
+
+def test_discovered_host_clusters_share_existing_personality(workflow, monkeypatch, tmp_path):
+    _, provider = workflow
+    provider.client.elements.return_value = [{"id": "c2"}, {"id": "c1"}]
+    provider.find_personality.return_value = "shared-personality"
+    provider.inapplicable_reason = Mock(return_value=None)
+    provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
+    monkeypatch.setattr(execution, "_provider", Mock(return_value=provider))
+    prepare = Mock()
+    monkeypatch.setattr(execution, "_prepare_host_image", prepare)
+    monkeypatch.setattr(execution, "_u", lambda: {})
+    result = execution.run_host_clusters(
+        target_version="9.1.0-123",
+        domain_id="domain-1",
+        schedule_for_later=False,
+        options={"personality_name": "existing"},
+    )
+    assert [item["clusterId"] for item in result["data"]["clusters"]] == ["c1", "c2"]
+    assert [
+        (call.kwargs["cluster_id"], call.kwargs["personality_id"])
+        for call in provider.create_upgrade.call_args_list
+    ] == [("c1", "shared-personality"), ("c2", "shared-personality")]
+    prepare.assert_not_called()
 
 
 def test_host_state_upgrades_discovered_clusters_in_order(workflow, monkeypatch, tmp_path):
@@ -2525,6 +2664,75 @@ def test_host_reuses_committed_image_after_interruption(provider, monkeypatch):
     create.assert_not_called()
 
 
+def _host_payload(provider, **options):
+    provider.client.get.return_value = {"domain": {"id": "domain"}}
+    return provider.build_upgrade_payload(
+        "domain",
+        "bundle",
+        "9.0.0-24755229",
+        "HOST",
+        cluster_id="cluster",
+        personality_id="personality",
+        **options,
+    )
+
+
+def _host_draft():
+    return {
+        "id": "upgrade",
+        "parallelUpgrade": True,
+        "resourceUpgradeSpecs": [
+            {
+                "resourceId": "cluster",
+                "personalitySpec": {"personalityId": "personality"},
+                "esxUpgradeOptionsSpec": {
+                    "disableDpm": True,
+                    "disableHac": False,
+                    "enableQuickboot": True,
+                    "enableQuickPatch": True,
+                    "evacuateOfflineVms": True,
+                    "enforceHclValidation": False,
+                    "esxUpgradeFailureAction": {
+                        "action": "RETRY",
+                        "retryCount": 3,
+                        "retryDelay": 300,
+                    },
+                    "preRemediationPowerAction": "DO_NOT_CHANGE_VMS_POWER_STATE",
+                },
+            }
+        ],
+    }
+
+
+def test_recovered_host_draft_matches_supported_defaults(provider):
+    requested = _host_payload(provider)
+    options = requested["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
+    assert options["enforceHclValidation"] is False
+    assert "silenceVsanHclDuringUpgrade" not in options
+    assert "quickPatchOptions" not in options
+    provider.validate_recovered_options(_host_draft(), requested)
+
+
+def test_recovered_host_draft_must_show_requested_hcl_and_quick_patch(provider):
+    requested = _host_payload(
+        provider, esx_enforce_hcl_validation=True, esx_quick_patch_mode="ENFORCE"
+    )
+    draft = _host_draft()
+    options = draft["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
+    with pytest.raises(ERROR, match="enforceHclValidation"):
+        provider.validate_recovered_options(draft, requested)
+    options["enforceHclValidation"] = True
+    with pytest.raises(ERROR, match="quickPatchOptions"):
+        provider.validate_recovered_options(draft, requested)
+    options["quickPatchOptions"] = {"quickPatchMode": "ENFORCE"}
+    provider.validate_recovered_options(draft, requested)
+
+
+def test_unsupported_silence_option_is_rejected(provider):
+    with pytest.raises(ERROR, match="unsupported"):
+        _host_payload(provider, esx_silence_vsan_hcl_during_upgrade=True)
+
+
 def test_recovered_vcenter_draft_requires_requested_network(provider):
     payload = provider.build_upgrade_payload(
         "d",
@@ -3283,3 +3491,29 @@ def test_prepare_release_lock_prevents_parallel_validation(release_provider, tmp
             execution.prepare_domain_release("9.0.0.0", domain_id="domain-1")
     provider.client.get.assert_not_called()
     provider.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "selector,configured,expected",
+    [
+        ({}, {"domain_id": "domain-1"}, "domain-1"),
+        ({}, {"domain_name": "workload"}, "domain-2"),
+        ({"domain_name": "workload"}, {"domain_id": "domain-1"}, "domain-2"),
+        ({"domain_id": "domain-1", "domain_name": "ignored"}, {}, "domain-1"),
+    ],
+)
+@pytest.mark.parametrize("saved_release", ["9.0.0.0", ""])
+def test_get_domain_release_reads_saved_state_instead_of_desired_pillar(
+    provider, monkeypatch, selector, configured, expected, saved_release
+):
+    saved = {"domainId": expected, "targetVersion": saved_release, "patches": []}
+    provider.client.elements.return_value = [{"id": "domain-2", "name": "workload"}]
+    provider.client.get.return_value = saved
+    connection = Mock(return_value=provider)
+    monkeypatch.setattr(execution, "_provider", connection)
+    monkeypatch.setattr(execution, "_u", lambda: {"target_release": "9.1.0.0", **configured})
+    assert execution.get_domain_release(profile="lab", **selector) == saved
+    connection.assert_called_once_with(profile="lab")
+    provider.client.get.assert_called_once_with(f"/v1/releases/domains/{expected}")
+    provider.client.post.assert_not_called()
+    provider.client.patch.assert_not_called()

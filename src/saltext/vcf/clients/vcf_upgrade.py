@@ -403,6 +403,20 @@ class VcfUpgradeProvider:
             )
         return _id(matches[0].get("id"), "domain_id")
 
+    def resolve_cluster_id(self, domain_id, cluster_name):
+        if not isinstance(cluster_name, str) or not cluster_name.strip():
+            raise CommandExecutionError("A nonempty cluster_name is required")
+        matches = [
+            cluster
+            for cluster in self.client.elements("/v1/clusters", {"domainId": _id(domain_id, "domain_id")})
+            if cluster.get("name") == cluster_name
+        ]
+        if len(matches) != 1:
+            raise CommandExecutionError(
+                f"Expected one cluster named {cluster_name!r} in domain {domain_id}; found {len(matches)}"
+            )
+        return _id(matches[0].get("id"), "cluster_id")
+
     def current_domain_version(self, domain_id):
         releases = self.client.elements("/v1/releases", {"domainId": _id(domain_id, "domain_id")})
         versions = {r.get("version") for r in releases if r.get("version")}
@@ -721,11 +735,12 @@ class VcfUpgradeProvider:
         esx_enable_quick_patch=True,
         esx_evacuate_offline_vms=True,
         esx_pre_remediation_power_action="DO_NOT_CHANGE_VMS_POWER_STATE",
-        esx_silence_vsan_hcl_during_upgrade=True,
+        esx_silence_vsan_hcl_during_upgrade=None,
+        esx_enforce_hcl_validation=False,
         esx_upgrade_failure_action="RETRY",
         esx_upgrade_failure_retry_count=3,
         esx_upgrade_failure_retry_delay=300,
-        esx_quick_patch_mode="AUTO",
+        esx_quick_patch_mode=None,
     ):
         if _component(component_type) == "NSX_EDGE":
             # Datapath (Edge) phase only. VCF 9.0+ rejects isEdgeOnlyUpgrade=true, so the
@@ -788,6 +803,11 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("At least one NSX upgrade phase must be enabled")
         spec = {"resourceId": cluster_id if component_type == "HOST" else domain_id}
         if component_type == "HOST":
+            if esx_silence_vsan_hcl_during_upgrade is not None:
+                raise CommandExecutionError(
+                    "esx_silence_vsan_hcl_during_upgrade is unsupported by the VCF API; "
+                    "use esx_enforce_hcl_validation to configure HCL validation"
+                )
             spec.update(
                 {
                     "type": "CLUSTER",
@@ -797,16 +817,19 @@ class VcfUpgradeProvider:
                         "enableQuickPatch": boolean(esx_enable_quick_patch),
                         "evacuateOfflineVms": boolean(esx_evacuate_offline_vms),
                         "preRemediationPowerAction": esx_pre_remediation_power_action,
-                        "silenceVsanHclDuringUpgrade": boolean(esx_silence_vsan_hcl_during_upgrade),
+                        "enforceHclValidation": boolean(esx_enforce_hcl_validation),
                         "esxUpgradeFailureAction": {
                             "action": esx_upgrade_failure_action,
                             "retryCount": int(esx_upgrade_failure_retry_count),
                             "retryDelay": int(esx_upgrade_failure_retry_delay),
                         },
-                        "quickPatchOptions": {"quickPatchMode": esx_quick_patch_mode},
                     },
                 }
             )
+            if esx_quick_patch_mode is not None:
+                spec["esxUpgradeOptionsSpec"]["quickPatchOptions"] = {
+                    "quickPatchMode": esx_quick_patch_mode
+                }
         elif component_type == "SDDC_MANAGER":
             spec["toVersion"] = str(target_version).split(" ", 1)[0]
 

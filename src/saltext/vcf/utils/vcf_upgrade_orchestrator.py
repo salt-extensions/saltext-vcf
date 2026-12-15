@@ -46,6 +46,20 @@ HEALTH_RETRY_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 60
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 
+HOST_SELECTORS = (("cluster_id", "cluster_name"), ("personality_id", "personality_name"))
+
+
+def layer_options(base, override):
+    """Merge options. A selector in ``override`` replaces both of its forms in ``base``."""
+    merged = dict(base or {})
+    override = override or {}
+    for pair in HOST_SELECTORS:
+        if any(override.get(key) is not None for key in pair):
+            for key in pair:
+                merged.pop(key, None)
+    merged.update(override)
+    return merged
+
 
 class VcfUpgradeOrchestrator:
     def __init__(self, provider, logger=None, *, cachedir="/var/cache/salt/minion"):
@@ -353,9 +367,12 @@ class VcfUpgradeOrchestrator:
                     raise CommandExecutionError("clusters must be a nonempty HOST cluster list")
                 for cluster in clusters:
                     item = dict(spec)
-                    item["name"] = "HOST:" + str(cluster.get("cluster_id", ""))
-                    item["options"] = dict(spec.get("options") or {})
-                    item["options"].update({k: v for k, v in cluster.items() if k != "name"})
+                    item["name"] = "HOST:" + str(
+                        cluster.get("cluster_id") or cluster.get("cluster_name", "")
+                    )
+                    item["options"] = layer_options(
+                        spec.get("options"), {k: v for k, v in cluster.items() if k != "name"}
+                    )
                     expanded.append(item)
             else:
                 spec.setdefault("name", spec["type"])
@@ -388,15 +405,31 @@ class VcfUpgradeOrchestrator:
                 set(inspect.signature(VcfUpgradeProvider.build_upgrade_payload).parameters)
                 - reserved
             )
+            if spec["type"] == "HOST":
+                valid.update({"cluster_name", "personality_name"})
+                if "personality_id" in options or "personality_name" in options:
+                    spec.pop("host_image", None)
+                if options.get("cluster_id") is None and "cluster_name" in options and (
+                    not isinstance(options["cluster_name"], str) or not options["cluster_name"].strip()
+                ):
+                    raise CommandExecutionError("A nonempty cluster_name is required")
+                if options.get("personality_id") is None and "personality_name" in options and (
+                    not isinstance(options["personality_name"], str)
+                    or not options["personality_name"].strip()
+                ):
+                    raise CommandExecutionError("A nonempty personality_name is required")
             if set(options) - valid:
                 raise CommandExecutionError(
                     f"Unsupported upgrade options: {sorted(set(options) - valid)}"
                 )
             if "host_image" in spec:
-                if spec["type"] != "HOST" or not options.get("cluster_id"):
+                if spec["type"] != "HOST" or not (
+                    options.get("cluster_id") or options.get("cluster_name")
+                ):
                     raise CommandExecutionError("Host image import requires HOST and cluster_id")
             elif spec["type"] == "HOST" and not all(
-                options.get(k) for k in ("cluster_id", "personality_id")
+                (options.get("cluster_id") or options.get("cluster_name"),
+                 options.get("personality_id") or options.get("personality_name"))
             ):
                 raise CommandExecutionError("HOST requires cluster_id and personality_id")
         # Stable sort: components run in COMPONENT_ORDER; entries of the same type
@@ -488,6 +521,17 @@ class VcfUpgradeOrchestrator:
                 required=spec["requires_timing"],
             )
         for spec in expanded:
+            if spec["type"] == "HOST" and "cluster_name" in spec["options"]:
+                name = spec["options"].pop("cluster_name")
+                if spec["options"].get("cluster_id") is None:
+                    spec["options"]["cluster_id"] = self.provider.resolve_cluster_id(domain, name)
+            if spec["type"] == "HOST" and "personality_name" in spec["options"]:
+                name = spec["options"].pop("personality_name")
+                if spec["options"].get("personality_id") is None:
+                    personality_id = self.provider.find_personality(name)
+                    if personality_id is None:
+                        raise CommandExecutionError(f"No personality named {name!r} found")
+                    spec["options"]["personality_id"] = personality_id
             spec["resource_id"] = self.provider.resolve_upgrade_resource(
                 domain, spec["type"], spec["options"].get("cluster_id")
             )

@@ -160,7 +160,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
 | `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; `isEdgeOnlyUpgrade` is not used, VCF 9.0+ rejects it); **must run after the ESX host (`HOST`) upgrade**. |
 | `VCENTER` | SDDC Manager selects the upgrade mechanism unless `vcenter_upgrade_mechanism` is supplied. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. See the [component options](README.md#component-options). |
-| `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or list the SDDC Manager `cluster_id` values to upgrade. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
+| `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or select clusters by SDDC Manager `cluster_id` or exact `cluster_name`. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 
 ### Several components in one command
 
@@ -195,7 +195,9 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
   on its own, check that `GET /v1/upgradables/domains/<domain-id>` shows `NSX_T_DATAPLANE` as
   `AVAILABLE` first.
 - `cluster_id` is the SDDC Manager cluster ID from `GET /v1/clusters`, not the vCenter `domain-c9` ID.
-  The host image step resolves the vCenter inventory IDs, imports the image, and saves its personality ID for the draft.
+  A `cluster_name` is resolved within the selected domain. If both are provided at the same level, `cluster_id` takes precedence. A more specific level (cluster item, then entry options, then shared options) replaces both forms of a selector.
+  Set `personality_name` or `personality_id` in HOST options to use an existing personality without importing an image. The ID takes precedence when both are supplied. Without a selector, the host image step imports an image and uses its personality ID.
+- SDDC Manager supports only one personality per version. All clusters and hosts managed by the same SDDC Manager must share that version's personality.
 - Each component runs its prechecks first. A failed precheck stops the run, and force or
   bypass options are not supported.
 

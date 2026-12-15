@@ -52,6 +52,14 @@ Set `target_release` to the domain's VCF release, such as `9.0.0.0`, without a
 component build. Each sequence entry's `target_version` selects that component's
 build or explicit `latest`. There is no default release or component target.
 
+To read the domain release target currently saved in SDDC Manager:
+
+```bash
+salt-call vcf_upgrade.get_domain_release domain_name=example-workload-domain
+```
+
+The response's `targetVersion` is empty when no target release is selected.
+
 ## Discover available versions
 
 With the SDDC Manager connection configured, list newer compatible release
