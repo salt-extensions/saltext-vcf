@@ -17,9 +17,6 @@
 
 {% macro args(item, ctype, selector) %}
     {% set target_version = item.entry.get('target_version') %}
-    {% if target_version is none %}
-    {%   set target_version = cfg.target_version %}
-    {% endif %}
     {% if not item.get('discover') %}
     - component_type: {{ ctype | tojson }}
     {% endif %}
@@ -113,7 +110,7 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 {% set last = namespace(id='notify-vcf-upgrade-' ~ slug ~ '-gate', mod='event') %}
 {% for item in entries %}
 {%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
-{%   set target_ver = item.entry.get('target_version') if item.entry.get('target_version') is not none else cfg.target_version %}
+{%   set target_ver = item.entry.get('target_version') or 'unset' %}
 {%   set selector = item.entry if item.entry.get('domain_id') is not none or item.entry.get('domain_name') is not none else cfg %}
 {%   set domain = selector.get('domain_id') if selector.get('domain_id') is not none else selector.get('domain_name') %}
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}

@@ -25,20 +25,50 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 A component starts only when the previous component's SLS fully succeeded; the first failure
 stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.vcenter`.
 
-The formula defaults to the full sequence in the table, sets `target_version: latest`,
-and syncs the online depot. Use `saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
-`target_version`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
-a `sequence` selects just that component. The selected build must already be
-visible in the depot during validation.
+The formula lists the full sequence in the table and syncs the online depot.
+Every enabled component requires its own explicit `target_version` (an exact build
+or `latest`); there is no shared build default. Override
+`saltext.vcf:vcf_upgrade:sequence` with the components approved for your environment.
+For a single component, use a one-entry sequence. The selected build must already
+be visible in the depot during validation.
+
+## Domain release
+
+Set the VCF release separately from component builds:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    domain_name: example-workload-domain
+    target_release: "9.0.0.0"
+    sequence:
+      - type: NSX_T_MANAGER
+        target_version: "9.0.0-24733063"
+        schedule_for_later: false
+      - type: HOST
+        target_version: "9.0.0-24755229"
+        schedule_for_later: false
+```
+
+With this pillar assigned, run `state.apply vcf-upgrade.domain-release test=true`,
+then `state.apply vcf-upgrade.domain-release`. This standalone state validates and
+saves the domain release without starting an upgrade. Component and full-upgrade
+SLS files do not include it automatically. There is no default `target_release`.
+
+A matching saved release is unchanged. Conflicting or partially configured plans,
+failed or warning validations, and additional/ambiguous NSX domain associations
+stop preparation for review. The `isShared` flag alone does not imply multiple
+domains. Component submissions require their exact bundle to be `AVAILABLE` for
+the domain after downloading; saving the release may reveal earlier prerequisites.
 
 ## Component options
 
-Set these values under `options` in a component's `sequence` entry (or under
-`options` for a single `component_type`). For example:
+Set these values under `options` in a component's `sequence` entry. For example:
 
 ```yaml
 sequence:
   - type: VCENTER
+    target_version: "9.0.0-<vcenter-build>"
     options:
       vcenter_upgrade_mechanism: InPlace
 ```
@@ -138,11 +168,11 @@ cluster and target. Resolve ambiguous upgrade or personality records in SDDC Man
 
 ## Target version
 
-The formula's shared `target_version` defaults to `latest`. Supply an exact version
-and build in `target_version` in the enclosing configuration or in each requested component
-to override it. Entries without a target inherit
-the enclosing target; an entry's target overrides it. With `latest`, the workflow resumes
-a matching unfinished upgrade or selects the newest matching PATCH bundle. Set `domain_name` or `domain_id`
+Set an exact version and build or explicit `latest` on each component's
+`target_version`. Component entries do not inherit a target from the enclosing
+configuration or from `target_release`. With `latest`, the workflow resumes a
+matching unfinished upgrade or selects the newest matching PATCH bundle.
+Set `domain_name` or `domain_id`
 in the existing upgrade spec or sequence entry. Entries with either key use their
 own selector. Other entries inherit the selector from `vcf_upgrade`.
 Set `schedule_for_later: false` to approve immediate execution, or

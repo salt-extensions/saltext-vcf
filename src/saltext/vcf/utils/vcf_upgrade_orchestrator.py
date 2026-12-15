@@ -332,7 +332,7 @@ class VcfUpgradeOrchestrator:
             result["health"] = self._health(plan, ctype, options)
         return result
 
-    def _expand(self, components, target_version, domain_id, *, domain_name=None):
+    def _expand(self, components, *, domain_id=None, domain_name=None):
         if not isinstance(components, (list, tuple)) or not components:
             raise CommandExecutionError("An explicit nonempty sequence is required")
         expanded = []
@@ -367,8 +367,6 @@ class VcfUpgradeOrchestrator:
                 raise CommandExecutionError("Sequence component names must be unique")
             keys.add(spec["name"])
             target = spec.get("target_version")
-            if target is None:
-                target = target_version
             spec["target_version"] = validate_target_version(target)
             entry_domain_id = spec.get("domain_id")
             entry_domain_name = spec.get("domain_name")
@@ -420,7 +418,7 @@ class VcfUpgradeOrchestrator:
     def sequence(
         self,
         components,
-        target_version=None,
+        *,
         domain_id=None,
         lifecycle=None,
         dry_run=False,
@@ -429,28 +427,26 @@ class VcfUpgradeOrchestrator:
         stage="all",
         prepare_host_image=None,
         expected_upgrade_id=None,
-        *,
         domain_name=None,
     ):
         with self.manager_lock(read_only=boolean(dry_run) or stage in {"validate", "report"}):
             return self._sequence(
                 components,
-                target_version,
-                domain_id,
-                lifecycle,
-                dry_run,
-                create_only,
-                sync_depot,
-                stage,
-                prepare_host_image,
-                expected_upgrade_id,
+                domain_id=domain_id,
+                lifecycle=lifecycle,
+                dry_run=dry_run,
+                create_only=create_only,
+                sync_depot=sync_depot,
+                stage=stage,
+                prepare_host_image=prepare_host_image,
+                expected_upgrade_id=expected_upgrade_id,
                 domain_name=domain_name,
             )
 
     def _sequence(
         self,
         components,
-        target_version=None,
+        *,
         domain_id=None,
         lifecycle=None,
         dry_run=False,
@@ -459,7 +455,6 @@ class VcfUpgradeOrchestrator:
         stage="all",
         prepare_host_image=None,
         expected_upgrade_id=None,
-        *,
         domain_name=None,
     ):
         if stage == "execute":
@@ -483,7 +478,7 @@ class VcfUpgradeOrchestrator:
         ):
             poll_settings(life[key], life["poll_interval_seconds"])
         # Validate the complete sequence before submitting any component.
-        expanded = self._expand(components, target_version, domain_id, domain_name=domain_name)
+        expanded = self._expand(components, domain_id=domain_id, domain_name=domain_name)
         if not expanded:
             return self.result(False, "All sequence components are disabled", sequence=[])
         if stage == "image" and (
@@ -682,6 +677,7 @@ class VcfUpgradeOrchestrator:
         """Use the same resumable workflow for a single component."""
         spec = {
             "type": component_type,
+            "target_version": target_version,
             "draft_mode": draft_mode,
             "schedule_for_later": schedule_for_later,
             "scheduled_timestamp": scheduled_timestamp,
@@ -689,13 +685,12 @@ class VcfUpgradeOrchestrator:
         }
         return self.sequence(
             [spec],
-            target_version,
-            domain_id,
-            {
+            domain_id=domain_id,
+            lifecycle={
                 "bundle_timeout_seconds": bundle_timeout,
                 "upgrade_timeout_seconds": upgrade_timeout,
                 "poll_interval_seconds": interval,
             },
-            dry_run,
+            dry_run=dry_run,
             domain_name=domain_name,
         )

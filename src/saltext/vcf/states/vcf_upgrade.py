@@ -36,6 +36,11 @@ def bundle_downloaded(name, **kwargs):
     return _call(name, "vcf_upgrade.download_bundle", **kwargs)
 
 
+def domain_release_prepared(name, **kwargs):
+    """Validate and select an explicit VCF release without starting upgrades."""
+    return _call(name, "vcf_upgrade.prepare_domain_release", **kwargs)
+
+
 def upgrade_created(name, **kwargs):
     """Create a draft or submit an explicitly approved direct upgrade after prechecks."""
     return _call(name, "vcf_upgrade.create_upgrade", **kwargs)

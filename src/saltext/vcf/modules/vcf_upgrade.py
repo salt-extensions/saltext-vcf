@@ -8,6 +8,7 @@ import requests
 
 from saltext.vcf.clients import cluster_config_software
 from saltext.vcf.clients import esxi_vlcm
+from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.clients.vcf_upgrade import validate_schedule
@@ -50,12 +51,6 @@ def _domain_selector(cfg, domain_id, domain_name):
     if domain_id is None and domain_name is None:
         return {"domain_id": cfg.get("domain_id"), "domain_name": cfg.get("domain_name")}
     return {"domain_id": domain_id, "domain_name": domain_name}
-
-
-def _target(value, cfg):
-    if value is not None:
-        return validate_target_version(value)
-    return cfg.get("target_version")
 
 
 def _schedule(schedule, timestamp, cfg):
@@ -185,6 +180,50 @@ def _orch(**kwargs):
     )
 
 
+def prepare_domain_release(
+    target_release=None,
+    domain_id=None,
+    dry_run=False,
+    *,
+    domain_name=None,
+    timeout=None,
+    poll_interval=None,
+    **kwargs,
+):
+    """Validate and save an explicit VCF release for one domain without upgrading it.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call vcf_upgrade.prepare_domain_release target_release=9.0.0.0 domain_name=workload
+    """
+    cfg = _u()
+    life = cfg.get("lifecycle") or {}
+    orch = _orch(**kwargs)
+    dry_run = boolean(dry_run)
+    with orch.manager_lock(read_only=dry_run):
+        domain_id = orch.provider.resolve_domain_id(**_domain_selector(cfg, domain_id, domain_name))
+        data = orch.provider.prepare_domain_release(
+            _selected(target_release, cfg.get("target_release")),
+            domain_id,
+            dry_run=dry_run,
+            timeout=life.get("precheck_timeout_seconds", 7200) if timeout is None else timeout,
+            interval=life.get("poll_interval_seconds", 60)
+            if poll_interval is None
+            else poll_interval,
+        )
+        return orch.result(
+            data["changed"],
+            "Domain release would be prepared"
+            if dry_run and data["changed"]
+            else "Domain release prepared"
+            if data["changed"]
+            else "Domain release already selected",
+            **data,
+        )
+
+
 def list_target_versions(
     component_type=None,
     domain_id=None,
@@ -248,7 +287,7 @@ def download_bundle(
     with orch.manager_lock(read_only=boolean(dry_run)):
         return orch.bundle_downloaded(
             component_type,
-            _target(target_version, cfg),
+            validate_target_version(target_version),
             life.get("wait_for_bundle", True) if wait is None else wait,
             life.get("bundle_timeout_seconds", 14400) if timeout is None else timeout,
             life.get("poll_interval_seconds", 60) if poll_interval is None else poll_interval,
@@ -272,7 +311,7 @@ def plan(
     cfg = _u()
     return _provider(**kwargs).plan(
         component_type,
-        _target(target_version, cfg),
+        validate_target_version(target_version),
         image_type=image_type,
         **_domain_selector(cfg, domain_id, domain_name),
     )
@@ -307,7 +346,8 @@ def _single(
         schedule_for_later, scheduled_timestamp, cfg
     )
     spec = {
-        "type": _selected(component_type, cfg.get("component_type")),
+        "type": _component(component_type),
+        "target_version": validate_target_version(target_version),
         "options": merged,
         "draft_mode": cfg.get("draft_mode") if draft_mode is None else draft_mode,
         "schedule_for_later": schedule_for_later,
@@ -317,7 +357,6 @@ def _single(
     }
     if host_image is not None:
         spec["host_image"] = host_image
-    target = _target(target_version, cfg)
     orch = locked_orch or _orch(**kwargs)
     prepare_host_image = None
     if stage == "image":
@@ -325,7 +364,6 @@ def _single(
     sequence = orch._sequence if locked_orch else orch.sequence
     return sequence(
         [spec],
-        target,
         lifecycle=cfg.get("lifecycle"),
         dry_run=dry_run,
         create_only=create_only,
@@ -497,7 +535,7 @@ def run_host_clusters(
     with orch.manager_lock(read_only=boolean(dry_run)):
         provider = orch.provider
         domain_id = provider.resolve_domain_id(**_domain_selector(cfg, domain_id, domain_name))
-        validate_target_version(_target(target_version, cfg))
+        validate_target_version(target_version)
         schedule_for_later, scheduled_timestamp = _schedule(
             schedule_for_later, scheduled_timestamp, cfg
         )
@@ -517,7 +555,7 @@ def run_host_clusters(
             {
                 "name": f"HOST:{cluster_id}",
                 "type": "HOST",
-                "target_version": _target(target_version, cfg),
+                "target_version": validate_target_version(target_version),
                 "draft_mode": _selected(draft_mode, cfg.get("draft_mode")),
                 "schedule_for_later": schedule_for_later,
                 "scheduled_timestamp": scheduled_timestamp,
@@ -617,10 +655,9 @@ def wait_for_precheck(check_set_id, timeout=7200, poll_interval=60, fail_on_erro
 
 def run_sequence(
     components=None,
-    target_version=None,
+    *,
     domain_id=None,
     dry_run=False,
-    *,
     domain_name=None,
     **kwargs,
 ):
@@ -634,10 +671,8 @@ def run_sequence(
     """
     cfg = _u()
     sequence = components if components is not None else cfg.get("sequence")
-    target = _target(target_version, cfg)
     return _orch(**kwargs).sequence(
         sequence,
-        target,
         lifecycle=cfg.get("lifecycle"),
         dry_run=dry_run,
         sync_depot=_sync_depot_enabled(cfg),

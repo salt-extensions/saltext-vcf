@@ -107,7 +107,7 @@ Leave `verify_ssl` true unless the appliance uses a certificate your minion does
 
 ## 6. Find the exact bundle build
 
-Set `target_version` to an exact `<release>-<build>` from the catalog or explicitly set it to `latest`.
+Set each component entry's `target_version` to an exact `<release>-<build>` from the catalog or explicitly set it to `latest`.
 A build number belongs to one
 release, so `9.2.0-12345678` does not exist if the catalog lists `9.1.2-12345678`.
 
@@ -131,6 +131,15 @@ The same build can appear twice. The code uses the downloaded entry, or the firs
 Always run `test=True` first. The dry run checks the configuration and that the bundle exists. It
 does not run the real prechecks. Drop `test=True` for the real run.
 
+### Prepare the domain release
+
+Assign an explicit `saltext.vcf:vcf_upgrade:target_release` such as `9.0.0.0` and
+select the domain by ID or name. Run `state.apply vcf-upgrade.domain-release test=True`,
+then `state.apply vcf-upgrade.domain-release` with that pillar. This validates and
+saves the domain release; it does not start upgrades. Inspect applicability before
+component prechecks. Existing conflicting plans and multi-domain NSX associations
+require review. This preparation is separate from the component/full SLS runs.
+
 ### One component
 
 ```bash
@@ -139,8 +148,8 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
     "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "vault_path": "<vault-secret-path>", "verify_ssl": true},
     "vcf_upgrade": {
       "depot": {"type": "online"},
-      "component_type": "<COMPONENT>",
-      "target_version": "<release>-<build>",
+      "target_release": "9.0.0.0",
+      "sequence": [{"type": "<COMPONENT>", "target_version": "<release>-<build>"}],
       "domain_id": "<SDDC Manager domain UUID>",
       "schedule_for_later": false
     }
@@ -148,7 +157,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 }'
 ```
 
-| `component_type` | Extra input |
+| Component `type` | Extra input |
 |---|---|
 | `SDDC_MANAGER` | none |
 | `HCX` | none. Runs after `SDDC_MANAGER` and before `NSX_T_MANAGER`. Uses a draft upgrade with prechecks. Post-upgrade validation checks only that the domain is `ACTIVE`, not the HCX version. |

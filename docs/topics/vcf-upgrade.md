@@ -24,9 +24,11 @@ saltext.vcf:
     # password: supply through an encrypted pillar/secret backend
     verify_ssl: true
   vcf_upgrade:
-    # Illustrative value: replace with a discovered, supported exact build.
-    target_version: "9.1.0-12345678"
-    component_type: SDDC_MANAGER
+    # Illustrative release and component build; replace with supported values.
+    target_release: "9.0.0.0"
+    sequence:
+      - type: SDDC_MANAGER
+        target_version: "9.0.0-24703748"
     domain_name: example-management-domain
     schedule_for_later: false # Immediate execution
     lifecycle:
@@ -42,7 +44,7 @@ under the common `saltext.vcf:vcf_upgrade` key. Wherever the upgrade spec accept
 `domain_id`, it also accepts `domain_name` in the same mapping. Use the exact name
 shown in SDDC Manager. `domain_id` wins when both keys are set in the same mapping.
 Set `target_version=latest` in a
-call or `target_version: latest` in pillar to select the newest matching depot
+component call or `target_version: latest` on a sequence entry to select the newest matching depot
 bundle. A workflow resumes a matching unfinished upgrade before selecting a new
 bundle. An omitted target fails validation in direct Python calls; the formula
 supplies `latest` from its defaults when no target is configured.
@@ -64,8 +66,8 @@ below is illustrative; replace it with the release you want to inspect:
 salt-call vcf_upgrade.list_bundle_builds 9.1.0.0 SDDC_MANAGER PATCH
 ```
 
-Copy the returned version/build string into `saltext.vcf:vcf_upgrade:target_version`
-or the relevant sequence entry. If the output includes `(released YYYY-MM-DD)`,
+Copy the returned version/build string into `target_version` on the matching
+`saltext.vcf:vcf_upgrade:sequence` entry. If the output includes `(released YYYY-MM-DD)`,
 omit that annotation:
 
 ```yaml
@@ -110,15 +112,49 @@ domain and resolved build, then runs or verifies its prechecks before committing
 draft. Provide those values through the call or the existing upgrade pillar. A
 precheck-only operation and draft creation can omit execution timing.
 
+## Prepare the domain release
+
+`target_release` is the domain's VCF release (for example `9.0.0.0`), without a
+component build. Each sequence entry's `target_version` remains its component's
+exact build or explicit `latest`. Neither value is inferred from the other.
+There is no default release or component target.
+
+Before component prechecks, explicitly prepare the selected domain:
+
+```bash
+salt-call state.apply vcf-upgrade.domain-release test=true
+salt-call state.apply vcf-upgrade.domain-release
+```
+
+The standalone SLS reads `target_release`, `domain_id`/`domain_name`, and `profile`
+from the existing upgrade mapping. It is not included automatically by component
+or full-upgrade SLS files. The equivalent execution call is:
+
+```bash
+salt-call vcf_upgrade.prepare_domain_release target_release=9.0.0.0 domain_name=example-workload-domain
+```
+
+Preparation validates the release, polls the validation result, saves the target
+only after successful validation, and verifies it through GET. It does not start
+an upgrade. A matching release is unchanged; conflicting releases and partial
+plans require operator review. Existing customizations on a matching release are
+preserved. New targets that could affect other NSX-associated domains are rejected.
+Test mode only reads inventory and the saved plan; it does not submit validation.
+
+A fresh component submission requires its exact bundle to be `AVAILABLE` for the
+selected domain in `/v1/system/upgradables` after download. A downloaded PATCH can
+still be inapplicable. A saved target does not guarantee that NSX is next; follow
+the server's upgrade sequence. Existing upgrades resume without this new-submission
+gate. SDDC Manager's own upgrade retains its separate bootstrap behavior.
+
 ## Explicit component sequencing
 
 List the components approved for your release and environment in
-`saltext.vcf:vcf_upgrade:sequence`. The formula retains its default full sequence
-and sets the shared `target_version` to `latest` to preserve its existing behavior.
-Direct Python calls still require a target through arguments or pillar.
-Supply an exact build or `latest` in the enclosing upgrade configuration or
-in each entry, along with execution timing. Entries without a target inherit
-the enclosing target; an entry's target overrides it. A sequence entry with either
+`saltext.vcf:vcf_upgrade:sequence`. The formula lists the full component order by default, but every enabled entry
+requires its own explicit exact build or `latest` before it can run. Override
+`sequence` with the approved components and their individual targets. There is no
+enclosing `target_version` fallback. Direct component calls require an explicit
+`target_version` argument. A sequence entry with either
 `domain_id` or `domain_name` uses its own selector. Entries with neither inherit the selector
 from `vcf_upgrade`.
 
@@ -126,6 +162,7 @@ from `vcf_upgrade`.
 saltext.vcf:
   vcf_upgrade:
     domain_id: REPLACE_SDDC_MANAGER_DOMAIN_UUID
+    target_release: "9.1.0.0"
     sequence:
       - type: NSX_T_MANAGER
         target_version: "9.1.0-12345678"
@@ -135,10 +172,10 @@ saltext.vcf:
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
         domain_name: example-workload-domain
-        target_version: "9.1.0-12345678"
+        target_version: "9.1.0-23456789"
         schedule_for_later: false
       - type: HOST
-        target_version: "9.1.0-12345678"
+        target_version: "9.1.0-34567890"
         schedule_for_later: false
         clusters:
           - name: management

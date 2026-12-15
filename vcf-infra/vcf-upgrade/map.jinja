@@ -15,14 +15,8 @@
   {% do vcenter.update({'password': salt['vault.read_secret'](vcenter['vault_path'], 'password')}) %}
 {% endif %}
 
-{#- Group the requested components by type. Without an explicit `sequence`, the single
-    `component_type` request is used. A component with no entry is skipped by its SLS. -#}
-{% set requested = vcf_pillar.get('vcf_upgrade') or {} %}
-{% if cfg.component_type and requested.get('sequence') is none %}
-{%   set items = [{'type': cfg.component_type, 'options': cfg.options, 'clusters': cfg.get('clusters'), 'esx_version': cfg.get('esx_version')}] %}
-{% else %}
-{%   set items = cfg.sequence or [] %}
-{% endif %}
+{#- Components always carry their own targets; no domain-release/build inheritance. -#}
+{% set items = cfg.sequence or [] %}
 {% set by_type = {} %}
 {% for raw in items %}
 {%   set entry = {'type': raw} if raw is string else raw %}
