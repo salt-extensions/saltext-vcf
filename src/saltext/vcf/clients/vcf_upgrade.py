@@ -1041,6 +1041,9 @@ class VcfUpgradeProvider:
             detail = self.upgrade_status(uid)
             if detail.get("bundleId") != bundle_id:
                 raise CommandExecutionError(f"Cannot confirm bundle for upgrade {uid}")
+            # A cancelled attempt is history on a subsequent run, not work to resume.
+            if detail.get("status") == "CANCELLED":
+                continue
             resources = detail.get("resourceUpgradeSpecs") or []
             if not resources or not all(r.get("resourceId") for r in resources):
                 raise CommandExecutionError(f"Cannot confirm resource scope for upgrade {uid}")

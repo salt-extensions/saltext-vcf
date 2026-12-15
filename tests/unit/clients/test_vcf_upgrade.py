@@ -2569,6 +2569,92 @@ def test_bundle_lookup_matches_image_type_on_requested_component(provider, image
     assert provider.list_bundle_builds("9.1.0", "VCENTER", image_type) == []
 
 
+@pytest.mark.parametrize("via_task", [False, True])
+@pytest.mark.parametrize("component", ["VCENTER", "HOST"])
+def test_cancelled_upgrade_is_not_recovered(provider, via_task, component):
+    task = {
+        "id": "task",
+        "resources": [
+            {"type": "BUNDLE", "resourceId": "bundle-1"},
+            {"type": "UPGRADE_ID", "resourceId": "cancelled"},
+        ],
+    }
+    provider.client.elements.side_effect = [
+        [] if via_task else [{"id": "cancelled", "bundleId": "bundle-1"}],
+        [task] if via_task else [],
+    ]
+    # The cancelled upgrade has no resource details. Its options can differ.
+    provider.client.get.return_value = {
+        "id": "cancelled",
+        "bundleId": "bundle-1",
+        "status": "CANCELLED",
+    }
+    options = {"cluster_id": "cluster"} if component == "HOST" else {}
+    assert provider.find_upgrade("domain", "bundle-1", component, options) is None
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "INPROGRESS", "CANCELLING", "COMPLETED_WITH_SUCCESS"])
+def test_cancelled_history_does_not_hide_current_upgrade(provider, status):
+    provider.client.elements.side_effect = [[{"id": "old"}, {"id": "current"}], []]
+    details = {
+        "old": {"id": "old", "bundleId": "bundle-1", "status": "CANCELLED"},
+        "current": {
+            "id": "current",
+            "bundleId": "bundle-1",
+            "status": status,
+            "resourceType": "CLUSTER",
+            "resourceUpgradeSpecs": [
+                {"resourceId": "cluster", "personalitySpec": {"personalityId": "image"}}
+            ],
+        },
+    }
+    provider.upgrade_status = Mock(side_effect=lambda uid: details[uid])
+    options = {"cluster_id": "cluster", "personality_id": "image"}
+    assert provider.find_upgrade("domain", "bundle-1", "HOST", options) == details["current"]
+
+
+def test_cancelled_upgrade_during_polling_still_fails(provider):
+    provider.upgrade_status = Mock(return_value={"status": "CANCELLED"})
+    with pytest.raises(ERROR, match="ended with CANCELLED"):
+        provider.wait_upgrade("upgrade", timeout=30, interval=1)
+
+
+def test_cancelled_host_is_replaced_with_new_draft_and_prechecked(workflow):
+    orch, provider = workflow
+    provider.find_upgrade = api.VcfUpgradeProvider.find_upgrade.__get__(provider)
+    provider.inapplicable_reason = Mock(return_value=None)
+    records = {"old": {"id": "old", "bundleId": "bundle-1", "status": "CANCELLED"}}
+    provider.client.elements.side_effect = lambda path, *args: (
+        [{"id": uid} for uid in records] if path == "/v1/upgrades" else []
+    )
+    provider.upgrade_status = Mock(side_effect=lambda uid: records[uid])
+
+    def create(**kwargs):
+        records["new"] = {
+            "id": "new", "bundleId": "bundle-1", "status": "DRAFT",
+            "resourceType": "CLUSTER", "resourceUpgradeSpecs": [
+                {"resourceId": "cluster", "personalitySpec": {"personalityId": "image"}}
+            ],
+        }
+        return {"upgradeId": "new", "draftModeUsed": True}
+
+    provider.create_upgrade.side_effect = create
+    component = {"type": "HOST", "options": {"cluster_id": "cluster", "personality_id": "image"}}
+    _run_sequence(orch, [component], stage="validate")
+    provider.create_upgrade.assert_not_called()
+    _run_sequence(orch, [component], stage="precheck")
+    provider.ensure_resource_idle.assert_called_once_with("cluster")
+    provider.start_precheck.assert_called_once_with(
+        "new", "domain-1", "bundle-1", "HOST", resource_id=None
+    )
+    provider.execute_upgrade.assert_not_called()
+    provider.find_precheck.return_value = "run-1"
+    provider.precheck_status = Mock(return_value={"status": "COMPLETED", "failed": False})
+    _run_sequence(orch, [component], stage="precheck")
+    provider.create_upgrade.assert_called_once()
+    provider.start_precheck.assert_called_once()
+
+
 def test_recover_upgrade_via_bundle_task_and_check_nsx_phase(provider):
     task = {
         "id": "task-1",
