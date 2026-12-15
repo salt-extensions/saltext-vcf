@@ -1,4 +1,4 @@
-{# Select the domain release explicitly before component prechecks. #}
+{# Prepare the domain release before dependent components; also callable on its own. #}
 {% from "vcf-upgrade/map.jinja" import cfg with context %}
 
 vcf-upgrade-domain-release:

@@ -332,7 +332,7 @@ class VcfUpgradeOrchestrator:
             result["health"] = self._health(plan, ctype, options)
         return result
 
-    def _expand(self, components, *, domain_id=None, domain_name=None):
+    def _expand(self, components):
         if not isinstance(components, (list, tuple)) or not components:
             raise CommandExecutionError("An explicit nonempty sequence is required")
         expanded = []
@@ -361,23 +361,12 @@ class VcfUpgradeOrchestrator:
                 spec.setdefault("name", spec["type"])
                 expanded.append(spec)
         keys = set()
-        resolved_domain_id = None
         for spec in expanded:
             if spec["name"] in keys:
                 raise CommandExecutionError("Sequence component names must be unique")
             keys.add(spec["name"])
             target = spec.get("target_version")
             spec["target_version"] = validate_target_version(target)
-            entry_domain_id = spec.get("domain_id")
-            entry_domain_name = spec.get("domain_name")
-            if entry_domain_id is None and entry_domain_name is None:
-                if resolved_domain_id is None:
-                    resolved_domain_id = self.provider.resolve_domain_id(domain_id, domain_name)
-                spec["domain_id"] = resolved_domain_id
-            else:
-                spec["domain_id"] = self.provider.resolve_domain_id(
-                    entry_domain_id, entry_domain_name
-                )
             draft = spec.get("draft_mode")
             if draft is not None and boolean(draft) != (spec["type"] != "SDDC_MANAGER"):
                 raise CommandExecutionError(
@@ -478,9 +467,10 @@ class VcfUpgradeOrchestrator:
         ):
             poll_settings(life[key], life["poll_interval_seconds"])
         # Validate the complete sequence before submitting any component.
-        expanded = self._expand(components, domain_id=domain_id, domain_name=domain_name)
+        expanded = self._expand(components)
         if not expanded:
             return self.result(False, "All sequence components are disabled", sequence=[])
+        domain = self.provider.resolve_domain_id(domain_id, domain_name)
         if stage == "image" and (
             prepare_host_image is None or any("host_image" not in spec for spec in expanded)
         ):
@@ -499,14 +489,14 @@ class VcfUpgradeOrchestrator:
             )
         for spec in expanded:
             spec["resource_id"] = self.provider.resolve_upgrade_resource(
-                spec["domain_id"], spec["type"], spec["options"].get("cluster_id")
+                domain, spec["type"], spec["options"].get("cluster_id")
             )
         if boolean(sync_depot) and not dry_run and stage not in {"report", "execute"}:
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
         for spec in expanded:
             if spec["target_version"] == "latest":
                 spec["active_bundle"] = self.provider.active_bundle(
-                    spec["domain_id"], spec["type"], spec["options"]
+                    domain, spec["type"], spec["options"]
                 )
                 if spec["requires_timing"] and spec["active_bundle"] is None:
                     validate_schedule(
@@ -517,7 +507,6 @@ class VcfUpgradeOrchestrator:
         for spec in expanded:
             ctype = spec["type"]
             target = spec["target_version"]
-            domain = spec["domain_id"]
             bundle = spec.get("active_bundle")
             if bundle is None:
                 bundle = self.provider.find_bundle(ctype, target, image_type="PATCH")

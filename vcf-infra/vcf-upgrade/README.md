@@ -22,8 +22,9 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 | 5 | `vcf-upgrade.host` | `HOST`, one workflow per cluster |
 | 6 | `vcf-upgrade.nsx-edge` | `NSX_EDGE` (after the hosts) |
 
-A component starts only when the previous component's SLS fully succeeded; the first failure
-stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.vcenter`.
+A component starts only when its prerequisites have succeeded;
+the first failure stops dependent work. Run one component alone with
+`salt-call state.apply vcf-upgrade.vcenter`.
 
 The formula lists the full sequence in the table and syncs the online depot.
 Every enabled component requires its own explicit `target_version` (an exact build
@@ -32,9 +33,10 @@ or `latest`); there is no shared build default. Override
 For a single component, use a one-entry sequence. The selected build must already
 be visible in the depot during validation.
 
-## Domain release
+## Upgrade targets
 
-Set the VCF release separately from component builds:
+Set `target_release` to the domain's VCF release and `target_version` on each
+component to its exact build or explicit `latest`. Neither has a default:
 
 ```yaml
 saltext.vcf:
@@ -49,17 +51,6 @@ saltext.vcf:
         target_version: "9.0.0-24755229"
         schedule_for_later: false
 ```
-
-With this pillar assigned, run `state.apply vcf-upgrade.domain-release test=true`,
-then `state.apply vcf-upgrade.domain-release`. This standalone state validates and
-saves the domain release without starting an upgrade. Component and full-upgrade
-SLS files do not include it automatically. There is no default `target_release`.
-
-A matching saved release is unchanged. Conflicting or partially configured plans,
-failed or warning validations, and additional/ambiguous NSX domain associations
-stop preparation for review. The `isShared` flag alone does not imply multiple
-domains. Component submissions require their exact bundle to be `AVAILABLE` for
-the domain after downloading; saving the release may reveal earlier prerequisites.
 
 ## Component options
 
@@ -172,9 +163,8 @@ Set an exact version and build or explicit `latest` on each component's
 `target_version`. Component entries do not inherit a target from the enclosing
 configuration or from `target_release`. With `latest`, the workflow resumes a
 matching unfinished upgrade or selects the newest matching PATCH bundle.
-Set `domain_name` or `domain_id`
-in the existing upgrade spec or sequence entry. Entries with either key use their
-own selector. Other entries inherit the selector from `vcf_upgrade`.
+Set `domain_name` or `domain_id` only in `vcf_upgrade` configuration.
+All sequence components use that domain. If both are set, `domain_id` takes precedence.
 Set `schedule_for_later: false` to approve immediate execution, or
 set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
 

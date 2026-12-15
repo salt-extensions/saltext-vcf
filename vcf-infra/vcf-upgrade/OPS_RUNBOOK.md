@@ -83,7 +83,8 @@ sed -i 's/^domain_id:.*/domain_id: null/' /srv/salt/vcf-upgrade/defaults.yaml
   the folder is not readable by that user you get `No matching sls found`. Directory mode 755 and
   file mode 644 fix it.
 - Supply the exact SDDC Manager `domain_name` or the domain UUID as `domain_id`
-  in the upgrade pillar. If both are set, the UUID takes precedence.
+  in `saltext.vcf:vcf_upgrade` mapping.
+  Every component uses that domain. If both are set, the UUID takes precedence.
 - `salt-call --local config.get file_roots` must list `/srv/salt`.
 
 ## 5. Connection pillar and proxy
@@ -131,14 +132,9 @@ The same build can appear twice. The code uses the downloaded entry, or the firs
 Always run `test=True` first. The dry run checks the configuration and that the bundle exists. It
 does not run the real prechecks. Drop `test=True` for the real run.
 
-### Prepare the domain release
-
-Assign an explicit `saltext.vcf:vcf_upgrade:target_release` such as `9.0.0.0` and
-select the domain by ID or name. Run `state.apply vcf-upgrade.domain-release test=True`,
-then `state.apply vcf-upgrade.domain-release` with that pillar. This validates and
-saves the domain release; it does not start upgrades. Inspect applicability before
-component prechecks. Existing conflicting plans and multi-domain NSX associations
-require review. This preparation is separate from the component/full SLS runs.
+Set `saltext.vcf:vcf_upgrade:target_release` to the VCF release, such as `9.0.0.0`,
+and select the domain by ID or name. Give each component its own `target_version`
+with an exact build or explicit `latest`.
 
 ### One component
 

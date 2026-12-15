@@ -40,14 +40,17 @@ saltext.vcf:
 
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
-under the common `saltext.vcf:vcf_upgrade` key. Wherever the upgrade spec accepts
-`domain_id`, it also accepts `domain_name` in the same mapping. Use the exact name
-shown in SDDC Manager. `domain_id` wins when both keys are set in the same mapping.
+under the common `saltext.vcf:vcf_upgrade` key. Set `domain_id` or `domain_name`
+on `vcf_upgrade` to select the domain for the entire sequence. Use the exact name
+shown in SDDC Manager. `domain_id` wins when both keys are set.
 Set `target_version=latest` in a
 component call or `target_version: latest` on a sequence entry to select the newest matching depot
 bundle. A workflow resumes a matching unfinished upgrade before selecting a new
-bundle. An omitted target fails validation in direct Python calls; the formula
-supplies `latest` from its defaults when no target is configured.
+bundle. Each enabled component requires an explicit exact build or `latest`.
+
+Set `target_release` to the domain's VCF release, such as `9.0.0.0`, without a
+component build. Each sequence entry's `target_version` selects that component's
+build or explicit `latest`. There is no default release or component target.
 
 ## Discover available versions
 
@@ -112,41 +115,6 @@ domain and resolved build, then runs or verifies its prechecks before committing
 draft. Provide those values through the call or the existing upgrade pillar. A
 precheck-only operation and draft creation can omit execution timing.
 
-## Prepare the domain release
-
-`target_release` is the domain's VCF release (for example `9.0.0.0`), without a
-component build. Each sequence entry's `target_version` remains its component's
-exact build or explicit `latest`. Neither value is inferred from the other.
-There is no default release or component target.
-
-Before component prechecks, explicitly prepare the selected domain:
-
-```bash
-salt-call state.apply vcf-upgrade.domain-release test=true
-salt-call state.apply vcf-upgrade.domain-release
-```
-
-The standalone SLS reads `target_release`, `domain_id`/`domain_name`, and `profile`
-from the existing upgrade mapping. It is not included automatically by component
-or full-upgrade SLS files. The equivalent execution call is:
-
-```bash
-salt-call vcf_upgrade.prepare_domain_release target_release=9.0.0.0 domain_name=example-workload-domain
-```
-
-Preparation validates the release, polls the validation result, saves the target
-only after successful validation, and verifies it through GET. It does not start
-an upgrade. A matching release is unchanged; conflicting releases and partial
-plans require operator review. Existing customizations on a matching release are
-preserved. New targets that could affect other NSX-associated domains are rejected.
-Test mode only reads inventory and the saved plan; it does not submit validation.
-
-A fresh component submission requires its exact bundle to be `AVAILABLE` for the
-selected domain in `/v1/system/upgradables` after download. A downloaded PATCH can
-still be inapplicable. A saved target does not guarantee that NSX is next; follow
-the server's upgrade sequence. Existing upgrades resume without this new-submission
-gate. SDDC Manager's own upgrade retains its separate bootstrap behavior.
-
 ## Explicit component sequencing
 
 List the components approved for your release and environment in
@@ -154,9 +122,8 @@ List the components approved for your release and environment in
 requires its own explicit exact build or `latest` before it can run. Override
 `sequence` with the approved components and their individual targets. There is no
 enclosing `target_version` fallback. Direct component calls require an explicit
-`target_version` argument. A sequence entry with either
-`domain_id` or `domain_name` uses its own selector. Entries with neither inherit the selector
-from `vcf_upgrade`.
+`target_version` argument. Set `domain_id` or `domain_name` only on the enclosing
+`vcf_upgrade` configuration; all sequence components use that domain.
 
 ```yaml
 saltext.vcf:
@@ -171,7 +138,6 @@ saltext.vcf:
           nsx_mp_upgrade: true
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
-        domain_name: example-workload-domain
         target_version: "9.1.0-23456789"
         schedule_for_later: false
       - type: HOST

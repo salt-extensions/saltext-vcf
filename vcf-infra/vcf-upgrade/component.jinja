@@ -1,7 +1,7 @@
 {#- Emits one VCF component as separate steps: validate -> [image for HOST] -> precheck -> upgrade -> report.
 
-- vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
-      previous component, so each component SLS also runs alone.
+- vcf-upgrade-<slug>-gate: configured components other than SDDC Manager require
+      domain release preparation; vcf-upgrade.sls also waits for the previous component.
 - Not configured in pillar: only a no-op "not configured" state is emitted.
 - vcf-upgrade-<slug>[-<cluster>]-<step>, per configured entry (one per HOST cluster; a
       cluster starts after the previous cluster's report):
@@ -15,14 +15,14 @@
 - HOST entries without a cluster list discover and process their clusters at runtime. -#}
 {% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
 
-{% macro args(item, ctype, selector) %}
+{% macro args(item, ctype) %}
     {% set target_version = item.entry.get('target_version') %}
     {% if not item.get('discover') %}
     - component_type: {{ ctype | tojson }}
     {% endif %}
     - target_version: {{ target_version | tojson }}
-    - domain_id: {{ selector.get('domain_id') | tojson }}
-    - domain_name: {{ selector.get('domain_name') | tojson }}
+    - domain_id: {{ cfg.get('domain_id') | tojson }}
+    - domain_name: {{ cfg.get('domain_name') | tojson }}
     - options: {{ item.options | tojson }}
     {% if ctype == 'HOST' %}
     - host_image: {{ item.host_image | tojson }}
@@ -46,10 +46,20 @@
 {% set running_jobs = salt['saltutil.running']() %}
 {% set active_jid = running_jobs[0]['jid'] if running_jobs else '' %}
 {% set domain = cfg.get('domain_id') if cfg.get('domain_id') is not none else cfg.get('domain_name') %}
+{% set prepare_release = ctype != 'SDDC_MANAGER' and by_type.get(ctype) %}
+
+{% if prepare_release %}
+include:
+  - vcf-upgrade.domain-release
+{% endif %}
 
 vcf-upgrade-{{ slug }}-gate:
   test.succeed_without_changes:
     - name: "VCF upgrade {{ ctype }}: ready to start"
+{% if prepare_release %}
+    - require:
+      - vcf_upgrade: vcf-upgrade-domain-release
+{% endif %}
 
 notify-vcf-upgrade-{{ slug }}-gate:
   event.send:
@@ -111,8 +121,6 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 {% for item in entries %}
 {%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
 {%   set target_ver = item.entry.get('target_version') or 'unset' %}
-{%   set selector = item.entry if item.entry.get('domain_id') is not none or item.entry.get('domain_name') is not none else cfg %}
-{%   set domain = selector.get('domain_id') if selector.get('domain_id') is not none else selector.get('domain_name') %}
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}
 {%   if item.get('discover') %}
 {%     set steps = [('upgrade', 'host_clusters_upgraded')] %}
@@ -126,7 +134,7 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 
 {{ base }}-{{ step }}:
   vcf_upgrade.{{ func }}:
-{{ args(item, ctype, selector) }}
+{{ args(item, ctype) }}
     {% if step == 'validate' %}
     - require_execution_approval: true
     {% endif %}
