@@ -96,6 +96,24 @@ def _id(value, name):
     return str(value)
 
 
+def _precheck_issue_summary(issues):
+    """Describe named findings using the severity and importance reported by SDDC Manager."""
+    findings = []
+    for issue in issues or []:
+        name = issue.get("validationName")
+        if not name:
+            continue
+        severity = str(issue.get("severity") or "ERROR").upper()
+        importance = issue.get("importanceLevel")
+        label = f"severity={severity}"
+        if importance:
+            label += f", importance={importance}"
+        finding = f"{name} ({label})"
+        if finding not in findings:
+            findings.append(finding)
+    return "; ".join(findings) if findings else "inspect get_precheck_status"
+
+
 class VcfUpgradeProvider:
     def __init__(
         self,
@@ -804,7 +822,10 @@ class VcfUpgradeProvider:
                         "severity": severity,
                         "resource": resource_hint,
                         "validationName": ctx.get("validationName"),
+                        "importanceLevel": ctx.get("importanceLevel"),
+                        "validationStatus": ctx.get("validationStatus"),
                         "message": node.get("message"),
+                        "remediationMessage": node.get("remediationMessage"),
                     }
                 )
         notes = node.get("notifications")
@@ -816,7 +837,10 @@ class VcfUpgradeProvider:
                             "severity": n.get("severity"),
                             "resource": resource_hint,
                             "validationName": ctx.get("validationName"),
+                            "importanceLevel": ctx.get("importanceLevel"),
+                            "validationStatus": ctx.get("validationStatus"),
                             "message": n.get("message"),
+                            "remediationMessage": n.get("remediationMessage"),
                         }
                     )
         else:
@@ -872,13 +896,8 @@ class VcfUpgradeProvider:
             )
             if last.get("isFinished"):
                 if last.get("failed") and fail_on_error:
-                    names = [
-                        i["validationName"]
-                        for i in last.get("issues") or []
-                        if i.get("validationName")
-                    ]
-                    detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
-                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
+                    detail = _precheck_issue_summary(last.get("issues"))
+                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed: {detail}")
                 return last
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for VCF precheck {check_set_id}")
