@@ -3,6 +3,8 @@
 import json
 from contextlib import nullcontext
 from copy import deepcopy
+from itertools import chain
+from itertools import repeat
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1665,17 +1667,41 @@ def test_only_vcenter_can_skip_the_draft(workflow, ctype):
     provider.create_upgrade.assert_not_called()
 
 
-def test_vcenter_default_change_to_direct_requires_timing(workflow, monkeypatch):
-    orch, obj = workflow
-    modes = iter([Mock(vcenter_draft_mode=None), Mock(vcenter_draft_mode=False)])
-    monkeypatch.setattr(api.VcfUpgradeProvider, "api", property(lambda self: next(modes)))
+@pytest.mark.parametrize(
+    "draft_mode,flow", [(None, DIRECT_FLOW), (False, DIRECT_FLOW), (True, DRAFT_FLOW)]
+)
+def test_vcenter_90_defaults_to_direct_submission(workflow, draft_mode, flow):
+    orch, provider = workflow
+    provider.manager_version.return_value = (9, 0)
+    assert _vcenter_flow(orch, provider, draft_mode) == flow
+
+
+def test_vcenter_default_follows_manager_upgraded_earlier_in_sequence(workflow):
+    orch, provider = workflow
+    version = [(9, 0)]
+    provider.manager_version.side_effect = lambda: version[0]
+
+    def create(**kwargs):
+        if kwargs["component_type"] == "SDDC_MANAGER":
+            version[0] = (9, 1)
+        return {"upgradeId": "upgrade-1", "draftModeUsed": kwargs["draft_mode"] is not False}
+
+    provider.create_upgrade.side_effect = create
+    _run_sequence(orch, ["SDDC_MANAGER", "VCENTER"])
+    assert provider.create_upgrade.call_args.kwargs["draft_mode"] is None
+    provider.execute_upgrade.assert_called_once()
+
+
+def test_vcenter_default_change_to_direct_requires_timing(workflow):
+    orch, provider = workflow
+    provider.manager_version.side_effect = chain([(9, 1)], repeat((9, 0)))
     with pytest.raises(ERROR, match="direct submission requires schedule_for_later"):
         orch.sequence(
             [{"type": "VCENTER", "target_version": "9.1.0-123"}],
             domain_id="domain-1",
             create_only=True,
         )
-    obj.create_upgrade.assert_not_called()
+    provider.create_upgrade.assert_not_called()
 
 
 def test_vcenter_direct_precheck_failure_never_starts_upgrade(workflow):

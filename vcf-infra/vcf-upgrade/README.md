@@ -191,6 +191,7 @@ All sequence components use that domain. If both are set, `domain_id` takes prec
 Set `schedule_for_later: false` to approve immediate execution, or
 set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
 Set `draft_mode: false` on a vCenter entry to submit it directly after prechecks.
+This is the default with SDDC Manager 9.0, which does not support vCenter drafts.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.

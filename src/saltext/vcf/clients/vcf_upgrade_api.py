@@ -41,7 +41,8 @@ class UpgradeApi90(UpgradeApi):
     selection keeps the Edge clusters out of the NSX Manager phase.
     """
 
-    vcenter_draft_mode = None
+    # SDDC Manager 9.0 rejects vCenter drafts.
+    vcenter_draft_mode = False
 
     def nsx_upgrade_spec(
         self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel

@@ -117,8 +117,9 @@ still needs API access and valid configuration; it does not run actual prechecks
 
 SDDC Manager upgrades use direct submission. The workflow runs prechecks before
 submitting them. NSX and HOST use drafts and prechecks before execution. vCenter
-uses a draft by default. Set `draft_mode: false` explicitly to use direct
-submission after prechecks.
+uses direct submission after prechecks by default with SDDC Manager 9.0 and uses a
+draft by default with later SDDC Manager versions. Set `draft_mode` explicitly to
+override the default when required by the server.
 
 `execute_upgrade` verifies that the upgrade ID matches the requested component,
 domain and resolved build, then runs or verifies its prechecks before committing the
