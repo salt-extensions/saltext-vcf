@@ -158,7 +158,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `SDDC_MANAGER` | none |
 | `HCX` | none. Runs after `SDDC_MANAGER` and before `NSX_T_MANAGER`. Uses a draft upgrade with prechecks. Post-upgrade validation checks only that the domain is `ACTIVE`, not the HCX version. |
 | `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
-| `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; `isEdgeOnlyUpgrade` is not used, VCF 9.0+ rejects it); **must run after the ESX host (`HOST`) upgrade**. |
+| `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; SDDC Manager 9.0 uses its Edge-only option instead); **must run after the ESX host (`HOST`) upgrade**. |
 | `VCENTER` | SDDC Manager selects the upgrade mechanism unless `vcenter_upgrade_mechanism` is supplied. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. See the [component options](README.md#component-options). |
 | `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or select clusters by SDDC Manager `cluster_id` or exact `cluster_name`. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 

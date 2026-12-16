@@ -746,8 +746,7 @@ class VcfUpgradeProvider:
     ):
         nsx_edge = _component(component_type) == "NSX_EDGE"
         if nsx_edge:
-            # Datapath (Edge) phase only. VCF 9.0+ rejects isEdgeOnlyUpgrade=true, so the
-            # management plane is skipped via isMpUpgrade=false instead.
+            # Datapath (Edge) phase only. Skip the management plane with isMpUpgrade=false.
             nsx_mp_upgrade = False
             nsx_datapath_appliance_upgrade = True
             nsx_edge_only_upgrade = False

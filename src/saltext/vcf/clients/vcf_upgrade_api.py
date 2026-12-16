@@ -33,6 +33,65 @@ class UpgradeApi(ABC):
         """Return whether a successful NSX upgrade included the Edge phase."""
 
 
+class UpgradeApi90(UpgradeApi):
+    """SDDC Manager 9.0.
+
+    The 9.0 NSX options have no isMpUpgrade and isDatapathApplianceUpgrade
+    flags. isEdgeOnlyUpgrade selects the Edge phase, and an empty Edge cluster
+    selection keeps the Edge clusters out of the NSX Manager phase.
+    """
+
+    vcenter_draft_mode = None
+
+    def nsx_upgrade_spec(
+        self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
+    ):
+        if not edge and (not mp or edge_only):
+            raise CommandExecutionError(
+                "SDDC Manager 9.0 upgrades NSX Edges without the management plane "
+                "only through the NSX_EDGE component"
+            )
+        spec = {
+            "nsxtId": fqdn,
+            "nsxtUpgradeOptions": {
+                "isEdgeOnlyUpgrade": edge,
+                "isHostClustersUpgradeParallel": host_parallel,
+                "isEdgeClustersUpgradeParallel": edge_parallel,
+            },
+        }
+        if not datapath:
+            spec["nsxtEdgeClusterUpgradeSpecs"] = []
+        return spec
+
+    def nsx_phase_matches(self, upgrade_id, nsx, component_type, options):
+        phase = nsx.get("nsxtUpgradeOptions") or {}
+        edge = component_type == "NSX_EDGE"
+        if (
+            "isMpUpgrade" in phase
+            or "isDatapathApplianceUpgrade" in phase
+            or not isinstance(phase.get("isEdgeOnlyUpgrade"), bool)
+        ):
+            raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {upgrade_id}")
+        if phase["isEdgeOnlyUpgrade"] != edge:
+            return False
+        if (
+            phase.get("isHostClustersUpgradeParallel")
+            is boolean(options.get("nsx_host_clusters_upgrade_parallel", False))
+            and phase.get("isEdgeClustersUpgradeParallel")
+            is boolean(options.get("nsx_edge_clusters_upgrade_parallel", False))
+            and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+            and not nsx.get("nsxtHostClusterUpgradeSpecs")
+        ):
+            return True
+        raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {upgrade_id}")
+
+    def edge_upgrade_completed(self, nsx):
+        options = nsx.get("nsxtUpgradeOptions") or {}
+        return options.get("isEdgeOnlyUpgrade") is True and not nsx.get(
+            "nsxtEdgeClusterUpgradeSpecs"
+        )
+
+
 class UpgradeApi91(UpgradeApi):
     """SDDC Manager 9.1."""
 
@@ -79,7 +138,7 @@ class UpgradeApi91(UpgradeApi):
         )
 
 
-VERSIONS = {(9, 1): UpgradeApi91}
+VERSIONS = {(9, 0): UpgradeApi90, (9, 1): UpgradeApi91}
 
 
 def for_version(version):
