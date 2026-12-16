@@ -240,6 +240,27 @@ class VcfUpgradeOrchestrator:
             )
         return ids.pop()
 
+    def _refresh_draft_mode(self, spec, plan):
+        """Read the default again: an earlier SDDC Manager upgrade can change the version."""
+        draft = self.provider.api.vcenter_draft_mode
+        if draft == spec["draft_mode"]:
+            return
+        if draft is False and not spec["requires_timing"]:
+            raise CommandExecutionError(
+                f"{spec['name']}: direct submission requires schedule_for_later"
+            )
+        spec["draft_mode"] = draft
+        spec["payload"] = self.provider.build_upgrade_payload(
+            plan["domainId"],
+            plan["bundleId"],
+            plan["targetVersion"],
+            spec["type"],
+            draft_mode=draft,
+            schedule_for_later=spec.get("schedule_for_later"),
+            scheduled_timestamp=spec.get("scheduled_timestamp"),
+            **spec["options"],
+        )
+
     def _component(self, spec, plan, remote, life, stage, create_only):
         ctype, options = spec["type"], spec.get("options") or {}
         result = {
@@ -560,6 +581,11 @@ class VcfUpgradeOrchestrator:
         if stage == "execute" and len(expanded) != 1:
             raise CommandExecutionError("Executing a draft requires one component")
         for spec in expanded:
+            spec["default_draft_mode"] = (
+                spec["type"] == "VCENTER" and spec.get("draft_mode") is None
+            )
+            if spec["default_draft_mode"]:
+                spec["draft_mode"] = self.provider.api.vcenter_draft_mode
             direct = spec["type"] == "SDDC_MANAGER" or spec.get("draft_mode") is False
             spec["requires_timing"] = spec.get("require_execution_approval") or (
                 stage in {"all", "upgrade", "execute"} and (not create_only or direct)
@@ -733,6 +759,8 @@ class VcfUpgradeOrchestrator:
                     }
                 )
             else:
+                if spec["default_draft_mode"]:
+                    self._refresh_draft_mode(spec, plan)
                 result = self._component(spec, plan, remote, life, stage, create_only)
                 results.append({**plan, **result})
         comment = f"VCF upgrade stage {stage}"

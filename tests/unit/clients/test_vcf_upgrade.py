@@ -24,6 +24,7 @@ ERROR = transport.CommandExecutionError
 def provider():
     obj = api.VcfUpgradeProvider("manager.test", "user", "secret")
     obj.client = Mock(base_url="https://manager.test")
+    obj.manager_version = Mock(return_value=(9, 1))
     return obj
 
 
@@ -1662,6 +1663,19 @@ def test_only_vcenter_can_skip_the_draft(workflow, ctype):
     with pytest.raises(ERROR, match="NSX, HCX and HOST require drafts"):
         _run_sequence(orch, [{"type": ctype, "draft_mode": False}], stage="validate")
     provider.create_upgrade.assert_not_called()
+
+
+def test_vcenter_default_change_to_direct_requires_timing(workflow, monkeypatch):
+    orch, obj = workflow
+    modes = iter([Mock(vcenter_draft_mode=None), Mock(vcenter_draft_mode=False)])
+    monkeypatch.setattr(api.VcfUpgradeProvider, "api", property(lambda self: next(modes)))
+    with pytest.raises(ERROR, match="direct submission requires schedule_for_later"):
+        orch.sequence(
+            [{"type": "VCENTER", "target_version": "9.1.0-123"}],
+            domain_id="domain-1",
+            create_only=True,
+        )
+    obj.create_upgrade.assert_not_called()
 
 
 def test_vcenter_direct_precheck_failure_never_starts_upgrade(workflow):

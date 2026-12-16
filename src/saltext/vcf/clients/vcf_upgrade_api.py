@@ -1,0 +1,87 @@
+"""SDDC Manager upgrade API behaviour for each supported manager version."""
+
+from abc import ABC
+from abc import abstractmethod
+
+from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
+from saltext.vcf.utils.vcf_upgrade_transport import boolean
+
+
+class UpgradeApi(ABC):
+    """Upgrade API behaviour that changes between SDDC Manager versions.
+
+    Each version class implements all methods. Version classes do not share code.
+    """
+
+    @property
+    @abstractmethod
+    def vcenter_draft_mode(self):
+        """Return the default vCenter draft_mode. None selects a draft."""
+
+    @abstractmethod
+    def nsx_upgrade_spec(
+        self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
+    ):
+        """Return the NSX upgrade input spec. ``edge`` selects the Edge phase."""
+
+    @abstractmethod
+    def nsx_phase_matches(self, upgrade_id, nsx, component_type, options):
+        """Return whether a recovered NSX upgrade runs the requested phase."""
+
+    @abstractmethod
+    def edge_upgrade_completed(self, nsx):
+        """Return whether a successful NSX upgrade included the Edge phase."""
+
+
+class UpgradeApi91(UpgradeApi):
+    """SDDC Manager 9.1."""
+
+    vcenter_draft_mode = None
+
+    def nsx_upgrade_spec(
+        self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
+    ):
+        return {
+            "nsxtId": fqdn,
+            "nsxtUpgradeOptions": {
+                "isMpUpgrade": mp,
+                "isDatapathApplianceUpgrade": datapath,
+                "isEdgeOnlyUpgrade": edge_only,
+                "isHostClustersUpgradeParallel": host_parallel,
+                "isEdgeClustersUpgradeParallel": edge_parallel,
+            },
+        }
+
+    def nsx_phase_matches(self, upgrade_id, nsx, component_type, options):
+        phase = nsx.get("nsxtUpgradeOptions") or {}
+        expected = {
+            "isMpUpgrade": component_type != "NSX_EDGE"
+            and boolean(options.get("nsx_mp_upgrade", True)),
+            "isDatapathApplianceUpgrade": component_type == "NSX_EDGE"
+            or boolean(options.get("nsx_datapath_appliance_upgrade", False)),
+            "isEdgeOnlyUpgrade": component_type != "NSX_EDGE"
+            and boolean(options.get("nsx_edge_only_upgrade", False)),
+        }
+        if not all(isinstance(phase.get(k), bool) for k in expected):
+            raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {upgrade_id}")
+        return not (
+            any(phase[k] != v for k, v in expected.items())
+            or nsx.get("nsxtEdgeClusterUpgradeSpecs")
+            or nsx.get("nsxtHostClusterUpgradeSpecs")
+        )
+
+    def edge_upgrade_completed(self, nsx):
+        options = nsx.get("nsxtUpgradeOptions") or {}
+        return (
+            options.get("isDatapathApplianceUpgrade") is True
+            and options.get("isEdgeOnlyUpgrade") is not True
+            and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+        )
+
+
+VERSIONS = {(9, 1): UpgradeApi91}
+
+
+def for_version(version):
+    """Return the API for a (major, minor) version; other versions use the newest one."""
+    return (VERSIONS.get(tuple(version[:2])) or VERSIONS[max(VERSIONS)])()
