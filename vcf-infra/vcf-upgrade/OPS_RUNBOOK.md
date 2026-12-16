@@ -82,8 +82,8 @@ sed -i 's/^domain_id:.*/domain_id: null/' /srv/salt/vcf-upgrade/defaults.yaml
 - `salt-call` runs as the `salt` user (`salt-call --local config.get user`). If `/srv/salt` or
   the folder is not readable by that user you get `No matching sls found`. Directory mode 755 and
   file mode 644 fix it.
-- `domain_id` must stay `null` in `defaults.yaml` unless you set a real SDDC Manager domain ID. An
-  ID such as `domain-c9` is a vCenter cluster ID and gives `GET /v1/domains/domain-c9 failed: HTTP 404`.
+- Supply the exact SDDC Manager `domain_name` or the domain UUID as `domain_id`
+  in the upgrade pillar. If both are set, the UUID takes precedence.
 - `salt-call --local config.get file_roots` must list `/srv/salt`.
 
 ## 5. Connection pillar and proxy
@@ -107,7 +107,8 @@ Leave `verify_ssl` true unless the appliance uses a certificate your minion does
 
 ## 6. Find the exact bundle build
 
-`target_build` must match the catalog exactly, as `<release>-<build>`. A build number belongs to one
+Set `target_build` to an exact `<release>-<build>` from the catalog or explicitly set it to `latest`.
+A build number belongs to one
 release, so `9.2.0-12345678` does not exist if the catalog lists `9.1.2-12345678`.
 
 ```bash
@@ -139,7 +140,9 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
     "vcf_upgrade": {
       "depot": {"type": "online"},
       "component_type": "<COMPONENT>",
-      "target_build": "<release>-<build>"
+      "target_build": "<release>-<build>",
+      "domain_id": "<SDDC Manager domain UUID>",
+      "schedule_for_later": false
     }
   }
 }'
@@ -151,7 +154,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `HCX` | none. Runs after `SDDC_MANAGER` and before `NSX_T_MANAGER`. Uses a draft upgrade with prechecks. Post-upgrade validation checks only that the domain is `ACTIVE`, not the HCX version. |
 | `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
 | `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; `isEdgeOnlyUpgrade` is not used, VCF 9.0+ rejects it); **must run after the ESX host (`HOST`) upgrade**. |
-| `VCENTER` | SDDC Manager selects the upgrade mechanism. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. |
+| `VCENTER` | SDDC Manager selects the upgrade mechanism unless `vcenter_upgrade_mechanism` is supplied. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. See the [component options](README.md#component-options). |
 | `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or list the SDDC Manager `cluster_id` values to upgrade. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 
 ### Several components in one command
@@ -165,15 +168,16 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
     "sddc_manager": {"host": "<sddc-manager>", "username": "administrator@vsphere.local", "vault_path": "<vault-secret-path>", "verify_ssl": true},
     "vcf_upgrade": {
       "depot": {"type": "online"},
+      "domain_id": "<SDDC Manager domain UUID>",
       "sequence": [
-        {"type": "SDDC_MANAGER",  "target_build": "<release>-<build>"},
-        {"type": "HCX",           "target_build": "<release>-<build>"},
-        {"type": "NSX_T_MANAGER", "target_build": "<release>-<build>",
+        {"type": "SDDC_MANAGER",  "target_build": "<release>-<build>", "schedule_for_later": false},
+        {"type": "HCX",           "target_build": "<release>-<build>", "schedule_for_later": false},
+        {"type": "NSX_T_MANAGER", "target_build": "<release>-<build>", "schedule_for_later": false,
          "options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}},
-        {"type": "VCENTER",       "target_build": "<release>-<build>"},
-        {"type": "HOST",          "target_build": "<release>-<build>",
+        {"type": "VCENTER",       "target_build": "<release>-<build>", "schedule_for_later": false},
+        {"type": "HOST",          "target_build": "<release>-<build>", "schedule_for_later": false,
          "clusters": [{"cluster_id": "<SDDC Manager cluster UUID>"}]},
-        {"type": "NSX_EDGE",      "target_build": "<release>-<build>"}
+        {"type": "NSX_EDGE",      "target_build": "<release>-<build>", "schedule_for_later": false}
       ]
     }
   }
@@ -217,7 +221,7 @@ do not want a terminal tied up. Check progress with `GET /v1/upgrades` or the SD
 |---|---|---|
 | `No matching sls found` | folder missing, wrong name, or not readable by the `salt` user | section 4 |
 | `ID ... multiple state declarations of the same type` | an old formula with several steps under one ID | use the current formula |
-| `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | `domain_id: null` |
+| `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | Supply the SDDC Manager domain UUID or omit `domain_id` and set `domain_name` |
 | `no upgrade bundle in the depot for target <build>` | the SLS skipped a component without a matching bundle | section 6 lists how to check the depot |
 | `submission outcome is unknown` | create call may have reached SDDC Manager | section 8 |
 | `HTTP 400 (UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE ...)` | bundle not applicable to the domain, for example NSX 9.2.0 while SDDC Manager is on 9.1.x | choose a bundle that matches the current release, or upgrade SDDC Manager first |

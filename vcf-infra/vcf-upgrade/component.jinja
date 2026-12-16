@@ -1,4 +1,4 @@
-{#- Emits one VCF component as separate steps: [image for HOST] -> validate -> precheck -> upgrade -> report.
+{#- Emits one VCF component as separate steps: validate -> [image for HOST] -> precheck -> upgrade -> report.
 
 - vcf-upgrade-<slug>-gate: passes at once; vcf-upgrade.sls extends it to wait for the
       previous component, so each component SLS also runs alone.
@@ -15,12 +15,17 @@
 - HOST entries without a cluster list discover and process their clusters at runtime. -#}
 {% from "vcf-upgrade/map.jinja" import cfg, by_type with context %}
 
-{% macro args(item, ctype, slug) %}
+{% macro args(item, ctype, selector) %}
+    {% set entry_build = item.entry.get('target_build', item.entry.get('target_version')) %}
+    {% if entry_build is none and (by_type.values() | map('length') | sum) > 1 %}
+    {%   set entry_build = '' %}
+    {% endif %}
     {% if not item.get('discover') %}
     - component_type: {{ ctype | tojson }}
     {% endif %}
-    - target_version: {{ (item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version) | tojson }}
-    - domain_id: {{ (item.entry.get('domain_id') or cfg.domain_id) | tojson }}
+    - target_version: {{ entry_build | tojson }}
+    - domain_id: {{ selector.get('domain_id') | tojson }}
+    - domain_name: {{ selector.get('domain_name') | tojson }}
     - options: {{ item.options | tojson }}
     {% if ctype == 'HOST' %}
     - host_image: {{ item.host_image | tojson }}
@@ -28,9 +33,11 @@
     {% if item.entry.get('draft_mode') is not none %}
     - draft_mode: {{ item.entry.draft_mode | tojson }}
     {% endif %}
-    {% if item.entry.get('schedule_for_later') %}
-    - schedule_for_later: true
-    - scheduled_timestamp: {{ item.entry.get('scheduled_timestamp') | tojson }}
+    {% if 'schedule_for_later' in item.entry %}
+    - schedule_for_later: {{ item.entry.schedule_for_later | tojson }}
+    {% endif %}
+    {% if 'scheduled_timestamp' in item.entry %}
+    - scheduled_timestamp: {{ item.entry.scheduled_timestamp | tojson }}
     {% endif %}
     - profile: {{ cfg.profile | tojson }}
     {% if not item.get('discover') %}
@@ -41,6 +48,7 @@
 {% macro component(slug, ctype) %}
 {% set running_jobs = salt['saltutil.running']() %}
 {% set active_jid = running_jobs[0]['jid'] if running_jobs else '' %}
+{% set domain = cfg.get('domain_id') if cfg.get('domain_id') is not none else cfg.get('domain_name') %}
 
 vcf-upgrade-{{ slug }}-gate:
   test.succeed_without_changes:
@@ -52,7 +60,7 @@ notify-vcf-upgrade-{{ slug }}-gate:
     - data:
         step: "VCF Upgrade {{ ctype }} ({{ slug }}): Gate Ready"
         status: "Completed"
-        details: "Domain: {{ cfg.domain_id | default('N/A') }} | Ready to start"
+        details: {{ ('Domain: ' ~ (domain or 'N/A') ~ ' | Ready to start') | tojson }}
         jid: {{ active_jid | tojson }}
         minion: {{ opts['id'] | tojson }}
     - require:
@@ -106,12 +114,13 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 {% for item in entries %}
 {%   set base = 'vcf-upgrade-' ~ slug ~ ('-' ~ item.suffix if item.suffix else '') %}
 {%   set target_ver = item.entry.get('target_build') or item.entry.get('target_version') or cfg.target_build or cfg.target_version %}
-{%   set dom_id = item.entry.get('domain_id') or cfg.domain_id %}
+{%   set selector = item.entry if item.entry.get('domain_id') is not none or item.entry.get('domain_name') is not none else cfg %}
+{%   set domain = selector.get('domain_id') if selector.get('domain_id') is not none else selector.get('domain_name') %}
 {%   set steps = [('validate', 'component_validated'), ('precheck', 'component_prechecked'), ('upgrade', 'component_upgraded'), ('report', 'component_reported')] %}
 {%   if item.get('discover') %}
 {%     set steps = [('upgrade', 'host_clusters_upgraded')] %}
 {%   elif ctype == 'HOST' %}
-{%     set steps = [('image', 'host_image_imported')] + steps %}
+{%     set steps = steps[:1] + [('image', 'host_image_imported')] + steps[1:] %}
 {%   endif %}
 {%   for step, func in steps %}
 {%     set scope_label = ("Domain Entry: " ~ item.suffix) if item.get('discover') else (("Cluster: " ~ item.suffix) if item.suffix else "") %}
@@ -120,7 +129,10 @@ notify-vcf-upgrade-{{ slug }}-skipped:
 
 {{ base }}-{{ step }}:
   vcf_upgrade.{{ func }}:
-{{ args(item, ctype, slug) }}
+{{ args(item, ctype, selector) }}
+    {% if step == 'validate' %}
+    - require_execution_approval: true
+    {% endif %}
     - require:
       - {{ last.mod }}: {{ last.id }}
 
@@ -130,7 +142,7 @@ notify-{{ base }}-{{ step }}:
     - data:
         step: {{ step_label | tojson }}
         status: "Completed"
-        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        details: {{ ('Domain: ' ~ (domain or 'N/A') ~ ' | Target: ' ~ target_ver) | tojson }}
         jid: {{ active_jid | tojson }}
         minion: {{ opts['id'] | tojson }}
         state_key: {{ state_key | tojson }}
@@ -143,7 +155,7 @@ notify-{{ base }}-{{ step }}-failed:
     - data:
         step: {{ step_label | tojson }}
         status: "Failed"
-        details: "Domain: {{ dom_id }} | Target: {{ target_ver }}"
+        details: {{ ('Domain: ' ~ (domain or 'N/A') ~ ' | Target: ' ~ target_ver) | tojson }}
         jid: {{ active_jid | tojson }}
         minion: {{ opts['id'] | tojson }}
         state_key: {{ state_key | tojson }}

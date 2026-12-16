@@ -18,7 +18,9 @@ from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
-from saltext.vcf.clients.vcf_upgrade import _version
+from saltext.vcf.clients.vcf_upgrade import select_build
+from saltext.vcf.clients.vcf_upgrade import validate_schedule
+from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcHttpError
@@ -37,7 +39,7 @@ COMPONENT_ORDER = (
 
 # The host SLS imports its image first. Each component then validates, prechecks, upgrades
 # and reports. "all" runs the upgrade workflow using the configured or imported image.
-STAGES = ("all", "image", "validate", "precheck", "upgrade", "report")
+STAGES = ("all", "image", "validate", "precheck", "upgrade", "report", "execute")
 PRECHECK_TERMINAL = SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED", "TIMED_OUT"}
 
 # SDDC Manager services can restart right after an upgrade; retry read-only validation.
@@ -62,7 +64,11 @@ class VcfUpgradeOrchestrator:
         self.lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Keep the inode after unlocking. Removing it lets simultaneous callers
         # acquire locks on different inodes for the same manager.
-        fd = os.open(self.lock_dir / f"{key}.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            self.lock_dir / f"{key}.lock",
+            os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+        )
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -94,36 +100,34 @@ class VcfUpgradeOrchestrator:
         sync_depot=False,
         *,
         image_type,
+        bundle=None,
     ):
         component_type = _component(component_type)
-        if not target_version:
-            raise CommandExecutionError("An explicit target version/build is required")
+        validate_target_version(target_version)
         poll_settings(timeout, interval)
         dry_run, wait = boolean(dry_run), boolean(wait)
         if boolean(sync_depot) and not dry_run:
             self._sync_depot(3600, interval)
-        existing = self.provider.find_bundle(
-            component_type, target_version, "SUCCESSFUL", image_type=image_type
-        )
-        if existing:
-            return self.result(
-                False,
-                "VCF upgrade bundle already downloaded",
-                bundleId=existing["id"],
-                version=existing.get("version"),
-                downloadStatus="SUCCESSFUL",
-            )
-        if dry_run:
+        if bundle is None:
             bundle = self.provider.find_bundle(
                 component_type, target_version, image_type=image_type
             )
-            if not bundle:
-                raise CommandExecutionError("No matching bundle found")
+        if not bundle:
+            raise CommandExecutionError("No matching bundle found")
+        if bundle.get("downloadStatus") == "SUCCESSFUL":
+            return self.result(
+                False,
+                "VCF upgrade bundle already downloaded",
+                bundleId=bundle["id"],
+                version=bundle.get("version"),
+                downloadStatus="SUCCESSFUL",
+            )
+        if dry_run:
             return self.result(
                 True, "VCF upgrade bundle would be downloaded", bundleId=bundle["id"]
             )
         data = self.provider.ensure_bundle_download(
-            component_type, target_version, image_type=image_type
+            component_type, target_version, image_type=image_type, bundle=bundle
         )
         changed = data.get("changed", False)
         if wait and data.get("downloadStatus") != "SUCCESSFUL":
@@ -140,27 +144,6 @@ class VcfUpgradeOrchestrator:
         if dry:
             return self.result(True, "VCF upgrade would be created", **kwargs)
         return self.result(True, "VCF upgrade created", **self.provider.create_upgrade(**kwargs))
-
-    def upgrade_executed(
-        self,
-        upgrade_id,
-        schedule_for_later=False,
-        scheduled_timestamp=None,
-        dry_run=False,
-    ):
-        status = str(self.provider.upgrade_status(upgrade_id).get("status", "")).upper()
-        if status in ACTIVE_UPGRADE | SUCCESS_UPGRADE:
-            return self.result(False, f"VCF upgrade already {status}", upgradeId=upgrade_id)
-        if status != "DRAFT":
-            raise CommandExecutionError(f"Upgrade cannot execute from {status or 'UNKNOWN'}")
-        if boolean(dry_run):
-            return self.result(True, "VCF upgrade would be executed", upgradeId=upgrade_id)
-        data = self.provider.execute_upgrade(upgrade_id, schedule_for_later, scheduled_timestamp)
-        return self.result(
-            data.get("changed", True),
-            "VCF upgrade execution submitted",
-            upgradeId=upgrade_id,
-        )
 
     def upgrade_monitored(self, upgrade_id, timeout=43200, interval=60):
         return self.result(
@@ -210,14 +193,15 @@ class VcfUpgradeOrchestrator:
 
     def _precheck(self, uid, plan, ctype, life):
         args = (uid, plan["domainId"], plan["bundleId"], ctype)
-        check = self.provider.find_precheck(*args)
+        check_resource = None if ctype in {"HOST", "HCX"} else plan["resourceId"]
+        check = self.provider.find_precheck(*args, resource_id=check_resource)
         if check:
             previous = self.provider.precheck_status(check)
             if previous["failed"] and previous["status"] in PRECHECK_TERMINAL:
                 check = None
         changed = not check
         if not check:
-            check = self.provider.start_precheck(*args)["checkSetId"]
+            check = self.provider.start_precheck(*args, resource_id=check_resource)["checkSetId"]
         result = self.provider.wait_precheck(
             check,
             life["precheck_timeout_seconds"],
@@ -261,6 +245,18 @@ class VcfUpgradeOrchestrator:
                 return dict(result, status="COMPLETED", skipped=True)
             if status not in ACTIVE_UPGRADE | {"DRAFT", "PENDING"}:
                 raise CommandExecutionError(f"Upgrade {uid} requires reconciliation: {status}")
+        if stage == "execute":
+            if status in ACTIVE_UPGRADE:
+                return dict(result, status=status)
+            if status != "DRAFT" or ctype == "SDDC_MANAGER":
+                raise CommandExecutionError(
+                    f"{ctype} upgrade cannot execute as a draft from {status or 'UNKNOWN'}"
+                )
+            self._precheck(uid, plan, ctype, life)
+            executed = self.provider.execute_upgrade(
+                uid, spec["schedule_for_later"], spec.get("scheduled_timestamp")
+            )
+            return dict(result, status="SUBMITTED", changed=executed["changed"])
         if stage == "report":
             raise CommandExecutionError(
                 f"{spec['name']}: not upgraded yet; no completed matching upgrade"
@@ -268,11 +264,12 @@ class VcfUpgradeOrchestrator:
         if not remote:
             downloaded = self.bundle_downloaded(
                 ctype,
-                plan["targetVersion"],
+                spec["target_version"],
                 True,
                 life["bundle_timeout_seconds"],
                 life["poll_interval_seconds"],
                 image_type="PATCH",
+                bundle=spec["bundle"],
             )
             result["changed"] = downloaded["changed"]
             if ctype == "SDDC_MANAGER":
@@ -292,7 +289,7 @@ class VcfUpgradeOrchestrator:
                     target_version=plan["targetVersion"],
                     component_type=ctype,
                     draft_mode=spec.get("draft_mode"),
-                    schedule_for_later=spec.get("schedule_for_later", False),
+                    schedule_for_later=spec.get("schedule_for_later"),
                     scheduled_timestamp=spec.get("scheduled_timestamp"),
                     **options,
                 )
@@ -321,7 +318,7 @@ class VcfUpgradeOrchestrator:
                 return dict(result, status="PRECHECK_COMPLETED")
             executed = self.provider.execute_upgrade(
                 uid,
-                spec.get("schedule_for_later", False),
+                spec.get("schedule_for_later"),
                 spec.get("scheduled_timestamp"),
             )
             result["changed"] |= executed["changed"]
@@ -336,7 +333,7 @@ class VcfUpgradeOrchestrator:
             result["health"] = self._health(plan, ctype, options)
         return result
 
-    def _expand(self, components, target_version, domain_id):
+    def _expand(self, components, target_version, domain_id, *, domain_name=None):
         if not isinstance(components, (list, tuple)) or not components:
             raise CommandExecutionError("An explicit nonempty sequence is required")
         expanded = []
@@ -365,26 +362,32 @@ class VcfUpgradeOrchestrator:
                 spec.setdefault("name", spec["type"])
                 expanded.append(spec)
         keys = set()
+        resolved_domain_id = None
         for spec in expanded:
             if spec["name"] in keys:
                 raise CommandExecutionError("Sequence component names must be unique")
             keys.add(spec["name"])
-            target = spec.get("target_build") or spec.get("target_version") or target_version
-            if target:
-                _version(target)
-            # No target: the newest depot bundle is chosen in _resolve_targets.
-            spec["target_version"] = target or None
-            spec["domain_id"] = spec.get("domain_id") or domain_id
+            target = select_build(spec.get("target_build"), spec.get("target_version"))
+            if target is None and len(expanded) == 1:
+                target = target_version
+            spec["target_version"] = validate_target_version(target)
+            entry_domain_id = spec.get("domain_id")
+            entry_domain_name = spec.get("domain_name")
+            if entry_domain_id is None and entry_domain_name is None:
+                if resolved_domain_id is None:
+                    resolved_domain_id = self.provider.resolve_domain_id(domain_id, domain_name)
+                spec["domain_id"] = resolved_domain_id
+            else:
+                spec["domain_id"] = self.provider.resolve_domain_id(
+                    entry_domain_id, entry_domain_name
+                )
             draft = spec.get("draft_mode")
             if draft is not None and boolean(draft) != (spec["type"] != "SDDC_MANAGER"):
                 raise CommandExecutionError(
                     "SDDC_MANAGER requires direct mode; other components require drafts"
                 )
-            if boolean(spec.get("schedule_for_later", False)) and not spec.get(
-                "scheduled_timestamp"
-            ):
-                raise CommandExecutionError("scheduled_timestamp is required")
-            options = spec.get("options") or {}
+            options = dict(spec.get("options") or {})
+            spec["options"] = options
             reserved = {
                 "domain_id",
                 "bundle_id",
@@ -426,6 +429,9 @@ class VcfUpgradeOrchestrator:
         sync_depot=False,
         stage="all",
         prepare_host_image=None,
+        expected_upgrade_id=None,
+        *,
+        domain_name=None,
     ):
         with self.manager_lock(read_only=boolean(dry_run) or stage in {"validate", "report"}):
             return self._sequence(
@@ -438,6 +444,8 @@ class VcfUpgradeOrchestrator:
                 sync_depot,
                 stage,
                 prepare_host_image,
+                expected_upgrade_id,
+                domain_name=domain_name,
             )
 
     def _sequence(
@@ -451,7 +459,12 @@ class VcfUpgradeOrchestrator:
         sync_depot=False,
         stage="all",
         prepare_host_image=None,
+        expected_upgrade_id=None,
+        *,
+        domain_name=None,
     ):
+        if stage == "execute":
+            _id(expected_upgrade_id, "upgrade_id")
         if stage not in STAGES:
             raise CommandExecutionError(f"Unsupported stage {stage!r}; use one of {STAGES}")
         dry_run = boolean(dry_run)
@@ -471,30 +484,50 @@ class VcfUpgradeOrchestrator:
         ):
             poll_settings(life[key], life["poll_interval_seconds"])
         # Validate the complete sequence before submitting any component.
-        expanded = self._expand(components, target_version, domain_id)
+        expanded = self._expand(components, target_version, domain_id, domain_name=domain_name)
         if not expanded:
             return self.result(False, "All sequence components are disabled", sequence=[])
         if stage == "image" and (
             prepare_host_image is None or any("host_image" not in spec for spec in expanded)
         ):
             raise CommandExecutionError("The image stage requires host image configuration")
-        if boolean(sync_depot) and not validating and stage != "report":
-            # Refresh the catalog first so newly published bundles can be found below.
+        if stage == "execute" and len(expanded) != 1:
+            raise CommandExecutionError("Executing a draft requires one component")
+        for spec in expanded:
+            direct = spec["type"] == "SDDC_MANAGER"
+            spec["requires_timing"] = spec.get("require_execution_approval") or (
+                stage in {"all", "upgrade", "execute"} and (not create_only or direct)
+            )
+            spec["schedule_for_later"] = validate_schedule(
+                spec.get("schedule_for_later"),
+                spec.get("scheduled_timestamp"),
+                required=spec["requires_timing"],
+            )
+        for spec in expanded:
+            spec["resource_id"] = self.provider.resolve_upgrade_resource(
+                spec["domain_id"], spec["type"], spec["options"].get("cluster_id")
+            )
+        if boolean(sync_depot) and not dry_run and stage not in {"report", "execute"}:
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
+        for spec in expanded:
+            if spec["target_version"] == "latest":
+                spec["active_bundle"] = self.provider.active_bundle(
+                    spec["domain_id"], spec["type"], spec["options"]
+                )
+                if spec["requires_timing"] and spec["active_bundle"] is None:
+                    validate_schedule(
+                        spec["schedule_for_later"], spec.get("scheduled_timestamp"), future=True
+                    )
         results = []
         pending = []
         for spec in expanded:
             ctype = spec["type"]
             target = spec["target_version"]
-            domain = spec["domain_id"] or self.provider.management_domain_id()
-            bundle = (
-                self.provider.find_bundle(ctype, target, image_type="PATCH")
-                if target
-                else (
-                    self.provider.active_bundle(domain, ctype, spec.get("options") or {})
-                    or self.provider.latest_bundle(ctype, "PATCH")
-                )
-            )
+            domain = spec["domain_id"]
+            bundle = spec.get("active_bundle")
+            if bundle is None:
+                bundle = self.provider.find_bundle(ctype, target, image_type="PATCH")
+            spec["bundle"] = bundle
             skip = boolean(spec.get("skip_inapplicable", False))
             if not bundle:
                 if skip:
@@ -513,9 +546,27 @@ class VcfUpgradeOrchestrator:
                 "domainId": domain,
                 "bundleId": bundle["id"],
                 "targetVersion": bundle["version"],
+                "resourceId": spec["resource_id"],
+                "sddcManager": urlsplit(self.provider.client.base_url).hostname,
             }
             options = dict(spec.get("options") or {})
             remote = self.provider.find_upgrade(domain, bundle["id"], ctype, options)
+            if stage == "execute" and (not remote or remote.get("id") != expected_upgrade_id):
+                raise CommandExecutionError(
+                    "upgrade_id does not match the selected component, build and scope"
+                )
+            if stage == "execute" and remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE | {
+                "DRAFT"
+            }:
+                raise CommandExecutionError(f"Upgrade cannot execute from {remote['status']}")
+            if spec["requires_timing"] and (
+                not remote or remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE
+            ):
+                validate_schedule(
+                    spec["schedule_for_later"],
+                    spec.get("scheduled_timestamp"),
+                    future=True,
+                )
             if skip and not remote:
                 reason = self.provider.inapplicable_reason(
                     ctype,
@@ -563,7 +614,7 @@ class VcfUpgradeOrchestrator:
                 bundle["version"],
                 ctype,
                 draft_mode=spec.get("draft_mode"),
-                schedule_for_later=spec.get("schedule_for_later", False),
+                schedule_for_later=spec.get("schedule_for_later"),
                 scheduled_timestamp=spec.get("scheduled_timestamp"),
                 **options,
             )
@@ -571,7 +622,10 @@ class VcfUpgradeOrchestrator:
         for index, (spec, plan, remote, action) in enumerate(pending):
             if (index or action) and not validating:
                 remote = self.provider.find_upgrade(
-                    plan["domainId"], plan["bundleId"], spec["type"], spec.get("options") or {}
+                    plan["domainId"],
+                    plan["bundleId"],
+                    spec["type"],
+                    spec.get("options") or {},
                 )
             if validating:
                 complete = remote and remote.get("status") in SUCCESS_UPGRADE
@@ -601,7 +655,8 @@ class VcfUpgradeOrchestrator:
                     }
                 )
             else:
-                results.append(self._component(spec, plan, remote, life, stage, create_only))
+                result = self._component(spec, plan, remote, life, stage, create_only)
+                results.append({**plan, **result})
         comment = f"VCF upgrade stage {stage}"
         if all(r.get("reason") for r in results):
             comment = "VCF upgrade skipped for " + ", ".join(
@@ -617,10 +672,12 @@ class VcfUpgradeOrchestrator:
         bundle_timeout=14400,
         upgrade_timeout=43200,
         interval=60,
-        schedule_for_later=False,
+        schedule_for_later=None,
         scheduled_timestamp=None,
         draft_mode=None,
         dry_run=False,
+        *,
+        domain_name=None,
         **options,
     ):
         """Use the same resumable workflow for a single component."""
@@ -641,4 +698,5 @@ class VcfUpgradeOrchestrator:
                 "poll_interval_seconds": interval,
             },
             dry_run,
+            domain_name=domain_name,
         )

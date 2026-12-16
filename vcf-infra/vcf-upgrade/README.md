@@ -28,14 +28,58 @@ stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.v
 The formula defaults to the full sequence in the table and syncs the online depot. Use
 `saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
 `target_build`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
-a `sequence` selects just that component.
+a `sequence` selects just that component. The selected build must already be
+visible in the depot during validation.
+
+## Component options
+
+Set these values under `options` in a component's `sequence` entry (or under
+`options` for a single `component_type`). For example:
+
+```yaml
+sequence:
+  - type: VCENTER
+    options:
+      vcenter_upgrade_mechanism: InPlace
+```
+
+The mechanism is optional. When omitted, the request leaves it to SDDC Manager
+to select the upgrade path. Known values include `InPlace`, `Migration`, and
+`ReducedDowntimeMigration`; availability depends on the installed and target
+versions and the SDDC Manager configuration. An explicitly selected unsupported
+mechanism is rejected by SDDC Manager.
+
+The following options are passed to SDDC Manager for the corresponding component.
+An unset value means the field is omitted; the server determines its behavior.
+
+| Component | Option | Default | Purpose |
+|---|---|---|---|
+| VCENTER | `vcenter_upgrade_mechanism` | unset | Optional upgrade mechanism override. |
+| VCENTER | `vcenter_appliance_size`, `vcenter_appliance_storage_size` | unset | Target appliance and storage sizes. |
+| VCENTER | `vcenter_network_mode` | unset | Temporary network: `AUTOMATIC` or `STATIC`. |
+| VCENTER | `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask`, `vcenter_temporary_gateway` | unset | IPv4 settings; all three are required for `STATIC`. |
+| NSX_T_MANAGER | `nsx_mp_upgrade` | `true` | Upgrade the management plane. |
+| NSX_T_MANAGER | `nsx_datapath_appliance_upgrade` | `false` | Upgrade datapath appliances. At least one of management plane and datapath must be enabled. |
+| NSX_T_MANAGER | `nsx_edge_only_upgrade` | `false` | Request Edge-only upgrade where the API supports it. |
+| NSX_T_MANAGER | `nsx_host_clusters_upgrade_parallel`, `nsx_edge_clusters_upgrade_parallel` | `false` | Upgrade the respective clusters in parallel. |
+| HOST | `cluster_id`, `personality_id` | unset | Select a cluster and imported image personality. The formula normally discovers or prepares these. |
+| HOST | `parallel_upgrade` | `true` | Request parallel upgrade. |
+| HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms`, `esx_silence_vsan_hcl_during_upgrade` | `true` | Control the corresponding ESXi upgrade options. |
+| HOST | `esx_pre_remediation_power_action` | `DO_NOT_CHANGE_VMS_POWER_STATE` | VM power action before remediation. |
+| HOST | `esx_upgrade_failure_action` | `RETRY` | Action on upgrade failure. |
+| HOST | `esx_upgrade_failure_retry_count`, `esx_upgrade_failure_retry_delay` | `3`, `300` | Retry count and delay passed to SDDC Manager. |
+| HOST | `esx_quick_patch_mode` | `AUTO` | Quick patch mode. |
+
+For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
+management-plane, datapath and Edge-only flags.
 
 ## ESXi image configuration
 
 Omit `clusters` or leave it empty to upgrade all clusters in the selected SDDC
 Manager domain. The HOST state discovers the clusters when it runs and upgrades
-them one at a time. Set `domain_id` to select a workload domain. The default is the
-management domain. To upgrade only specific clusters, list their SDDC Manager
+them one at a time. Set `domain_name` to the exact SDDC Manager domain name or
+set `domain_id` to its UUID. When both are set, `domain_id` takes precedence.
+To upgrade only specific clusters, list their SDDC Manager
 cluster IDs under `clusters`.
 The image state reads the ESXi target from the selected HOST bundle and matches its
 build to a base image in the vCenter vLCM depot. To specify the exact depot image
@@ -94,9 +138,13 @@ cluster and target. Resolve ambiguous upgrade or personality records in SDDC Man
 
 ## Target build
 
-Supply an exact `target_build` to select a particular depot build across staged calls.
-Without an explicit target the workflow first looks for a matching unfinished upgrade.
-Otherwise it selects the newest matching PATCH bundle.
+Supply an exact `target_build` or explicitly set `target_build: latest` for each
+requested component. With `latest`, the workflow resumes a matching unfinished
+upgrade or selects the newest matching PATCH bundle. Set `domain_name` or `domain_id`
+in the existing upgrade spec or sequence entry. Entries with either key use their
+own selector. Other entries inherit the selector from `vcf_upgrade`.
+Set `schedule_for_later: false` to approve immediate execution, or
+set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.

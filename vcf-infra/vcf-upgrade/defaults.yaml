@@ -1,9 +1,10 @@
 # Read SDDC Manager and vCenter connections from saltext.vcf pillar.
-# A null target selects the latest matching depot bundle.
+# Supply an exact build or explicitly select latest, and specify the domain ID or name.
 component_type: null
 target_version: null
 target_build: null
 domain_id: null
+domain_name: null
 profile: null
 depot:
   type: online

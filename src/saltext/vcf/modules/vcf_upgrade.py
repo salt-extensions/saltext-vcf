@@ -10,6 +10,9 @@ from saltext.vcf.clients import cluster_config_software
 from saltext.vcf.clients import esxi_vlcm
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _version
+from saltext.vcf.clients.vcf_upgrade import select_build
+from saltext.vcf.clients.vcf_upgrade import validate_schedule
+from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils import vcenter
 from saltext.vcf.utils.vcf_upgrade_orchestrator import VcfUpgradeOrchestrator
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
@@ -38,6 +41,28 @@ def _provider(profile=None, **kwargs):
 def _u():
     root = __opts__.get("pillar", {}).get("saltext.vcf") or __opts__.get("saltext.vcf") or {}
     return root.get("vcf_upgrade", {}) or {}
+
+
+def _selected(value, fallback):
+    return fallback if value is None else value
+
+
+def _domain_selector(cfg, domain_id, domain_name):
+    if domain_id is None and domain_name is None:
+        return {"domain_id": cfg.get("domain_id"), "domain_name": cfg.get("domain_name")}
+    return {"domain_id": domain_id, "domain_name": domain_name}
+
+
+def _target(value, cfg):
+    if value is not None:
+        return validate_target_version(value)
+    return select_build(cfg.get("target_build"), cfg.get("target_version"))
+
+
+def _schedule(schedule, timestamp, cfg):
+    if schedule is None and timestamp is None:
+        return cfg.get("schedule_for_later"), cfg.get("scheduled_timestamp")
+    return schedule, timestamp
 
 
 def _sync_depot_enabled(cfg):
@@ -151,12 +176,20 @@ def _prepare_host_image(provider, profile, spec, bundle, image_name):
 
 def _orch(**kwargs):
     return VcfUpgradeOrchestrator(
-        _provider(**kwargs), log, cachedir=__opts__.get("cachedir", "/var/cache/salt/minion")
+        _provider(**kwargs),
+        log,
+        cachedir=__opts__.get("cachedir", "/var/cache/salt/minion"),
     )
 
 
 def list_target_versions(
-    component_type=None, domain_id=None, current_version=None, min_bump=None, **kwargs
+    component_type=None,
+    domain_id=None,
+    current_version=None,
+    min_bump=None,
+    *,
+    domain_name=None,
+    **kwargs,
 ):
     """List release candidates; this is discovery, not upgrade-path approval.
 
@@ -169,9 +202,9 @@ def list_target_versions(
     cfg = _u()
     return _provider(**kwargs).list_target_versions(
         component_type or cfg.get("component_type"),
-        domain_id or cfg.get("domain_id"),
-        current_version,
-        min_bump or cfg.get("min_bump", "ANY"),
+        current_version=current_version,
+        min_bump=min_bump or cfg.get("min_bump", "ANY"),
+        **_domain_selector(cfg, domain_id, domain_name),
     )
 
 
@@ -212,7 +245,7 @@ def download_bundle(
     with orch.manager_lock(read_only=boolean(dry_run)):
         return orch.bundle_downloaded(
             component_type,
-            target_version or cfg.get("target_build") or cfg.get("target_version"),
+            _target(target_version, cfg),
             life.get("wait_for_bundle", True) if wait is None else wait,
             life.get("bundle_timeout_seconds", 14400) if timeout is None else timeout,
             life.get("poll_interval_seconds", 60) if poll_interval is None else poll_interval,
@@ -222,7 +255,9 @@ def download_bundle(
         )
 
 
-def plan(component_type, target_version=None, domain_id=None, *, image_type, **kwargs):
+def plan(
+    component_type, target_version=None, domain_id=None, *, image_type, domain_name=None, **kwargs
+):
     """Resolve a downloaded bundle and domain without submitting an upgrade.
 
     CLI Example:
@@ -234,9 +269,9 @@ def plan(component_type, target_version=None, domain_id=None, *, image_type, **k
     cfg = _u()
     return _provider(**kwargs).plan(
         component_type,
-        target_version or cfg.get("target_build") or cfg.get("target_version"),
-        domain_id or cfg.get("domain_id"),
+        _target(target_version, cfg),
         image_type=image_type,
+        **_domain_selector(cfg, domain_id, domain_name),
     )
 
 
@@ -255,27 +290,31 @@ def _single(
     stage="all",
     host_image=None,
     locked_orch=None,
+    expected_upgrade_id=None,
+    require_execution_approval=False,
+    *,
+    domain_name=None,
 ):
     cfg = _u()
     merged = dict(cfg.get("options") or {})
     merged.update(options or {})
     if host_image is not None:
         merged.pop("personality_id", None)
+    schedule_for_later, scheduled_timestamp = _schedule(
+        schedule_for_later, scheduled_timestamp, cfg
+    )
     spec = {
-        "type": component_type or cfg.get("component_type"),
+        "type": _selected(component_type, cfg.get("component_type")),
         "options": merged,
         "draft_mode": cfg.get("draft_mode") if draft_mode is None else draft_mode,
-        "schedule_for_later": (
-            cfg.get("schedule_for_later", False)
-            if schedule_for_later is None
-            else schedule_for_later
-        ),
-        "scheduled_timestamp": scheduled_timestamp or cfg.get("scheduled_timestamp"),
+        "schedule_for_later": schedule_for_later,
+        "scheduled_timestamp": scheduled_timestamp,
         "skip_inapplicable": skip_inapplicable,
+        "require_execution_approval": require_execution_approval,
     }
     if host_image is not None:
         spec["host_image"] = host_image
-    target = target_version or cfg.get("target_build") or cfg.get("target_version")
+    target = _target(target_version, cfg)
     orch = locked_orch or _orch(**kwargs)
     prepare_host_image = None
     if stage == "image":
@@ -284,13 +323,14 @@ def _single(
     return sequence(
         [spec],
         target,
-        domain_id or cfg.get("domain_id"),
-        cfg.get("lifecycle"),
+        lifecycle=cfg.get("lifecycle"),
         dry_run=dry_run,
         create_only=create_only,
         sync_depot=_sync_depot_enabled(cfg),
         stage=stage,
         prepare_host_image=prepare_host_image,
+        expected_upgrade_id=expected_upgrade_id,
+        **_domain_selector(cfg, domain_id, domain_name),
     )
 
 
@@ -303,16 +343,11 @@ def create_upgrade(
     scheduled_timestamp=None,
     options=None,
     dry_run=False,
+    *,
+    domain_name=None,
     **kwargs,
 ):
-    """Ensure one upgrade creation. Direct-mode SDDC Manager creation starts execution.
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-call vcf_upgrade.create_upgrade
-    """
+    """Create a draft or submit an explicitly approved direct upgrade after prechecks."""
     return _single(
         component_type,
         target_version,
@@ -324,31 +359,39 @@ def create_upgrade(
         dry_run,
         True,
         kwargs,
+        domain_name=domain_name,
     )
 
 
 def execute_upgrade(
-    upgrade_id, schedule_for_later=None, scheduled_timestamp=None, dry_run=False, **kwargs
+    upgrade_id,
+    schedule_for_later=None,
+    scheduled_timestamp=None,
+    dry_run=False,
+    *,
+    component_type=None,
+    target_version=None,
+    domain_id=None,
+    domain_name=None,
+    options=None,
+    **kwargs,
 ):
-    """Commit a draft explicitly; whole workflows run prechecks before this step.
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-call vcf_upgrade.execute_upgrade UPGRADE_ID
-    """
-    cfg = _u()
-    orch = _orch(**kwargs)
-    with orch.manager_lock(read_only=boolean(dry_run)):
-        return orch.upgrade_executed(
-            upgrade_id,
-            cfg.get("schedule_for_later", False)
-            if schedule_for_later is None
-            else schedule_for_later,
-            scheduled_timestamp or cfg.get("scheduled_timestamp"),
-            dry_run,
-        )
+    """Verify and commit the selected draft after its correlated prechecks pass."""
+    return _single(
+        component_type,
+        target_version,
+        domain_id,
+        None,
+        schedule_for_later,
+        scheduled_timestamp,
+        options,
+        dry_run,
+        False,
+        kwargs,
+        stage="execute",
+        expected_upgrade_id=upgrade_id,
+        domain_name=domain_name,
+    )
 
 
 def get_upgrade_status(upgrade_id, **kwargs):
@@ -392,6 +435,9 @@ def run(
     skip_inapplicable=False,
     stage="all",
     host_image=None,
+    require_execution_approval=False,
+    *,
+    domain_name=None,
     **kwargs,
 ):
     """Run/resume one component through download, precheck, execution and verification.
@@ -424,6 +470,8 @@ def run(
         skip_inapplicable,
         stage,
         host_image,
+        require_execution_approval=require_execution_approval,
+        domain_name=domain_name,
     )
 
 
@@ -436,6 +484,8 @@ def run_host_clusters(
     options=None,
     host_image=None,
     dry_run=False,
+    *,
+    domain_name=None,
     **kwargs,
 ):
     """Discover a domain's clusters and run the HOST upgrade for each one in order."""
@@ -443,9 +493,13 @@ def run_host_clusters(
     orch = _orch(**kwargs)
     with orch.manager_lock(read_only=boolean(dry_run)):
         provider = orch.provider
-        domain_id = _id(
-            domain_id or cfg.get("domain_id") or provider.management_domain_id(), "domain_id"
+        domain_id = provider.resolve_domain_id(**_domain_selector(cfg, domain_id, domain_name))
+        validate_target_version(_target(target_version, cfg))
+        schedule_for_later, scheduled_timestamp = _schedule(
+            schedule_for_later, scheduled_timestamp, cfg
         )
+        validate_schedule(schedule_for_later, scheduled_timestamp, required=True)
+        provider.resolve_upgrade_resource(domain_id, "HOST")
         clusters = provider.client.elements("/v1/clusters", {"domainId": domain_id})
         cluster_ids = sorted({_id(cluster.get("id"), "cluster_id") for cluster in clusters})
         if not cluster_ids:
@@ -453,10 +507,32 @@ def run_host_clusters(
                 False, f"No clusters to upgrade in domain {domain_id}", clusters=[]
             )
 
+        image_settings = {"esx_version": None} if host_image is None else host_image
+        image_options = {**(cfg.get("options") or {}), **(options or {})}
+        image_options.pop("personality_id", None)
+        preflight = [
+            {
+                "name": f"HOST:{cluster_id}",
+                "type": "HOST",
+                "target_version": _target(target_version, cfg),
+                "draft_mode": _selected(draft_mode, cfg.get("draft_mode")),
+                "schedule_for_later": schedule_for_later,
+                "scheduled_timestamp": scheduled_timestamp,
+                "options": {**image_options, "cluster_id": cluster_id},
+                "host_image": image_settings,
+                "skip_inapplicable": True,
+            }
+            for cluster_id in cluster_ids
+        ]
+        orch._sequence(preflight, domain_id=domain_id, dry_run=True, stage="all")
         results = []
         skipped = []
         for cluster_id in cluster_ids:
-            log.info("Processing HOST upgrade for cluster %s in domain %s", cluster_id, domain_id)
+            log.info(
+                "Processing HOST upgrade for cluster %s in domain %s",
+                cluster_id,
+                domain_id,
+            )
             args = {
                 "component_type": "HOST",
                 "target_version": target_version,
@@ -465,7 +541,7 @@ def run_host_clusters(
                 "schedule_for_later": schedule_for_later,
                 "scheduled_timestamp": scheduled_timestamp,
                 "options": dict(options or {}, cluster_id=cluster_id),
-                "host_image": host_image if host_image is not None else {"esx_version": None},
+                "host_image": image_settings,
                 "dry_run": dry_run,
                 "skip_inapplicable": True,
                 "kwargs": kwargs,
@@ -473,7 +549,11 @@ def run_host_clusters(
                 "locked_orch": orch,
             }
             image = _single(stage="image", **args)
-            result = {"clusterId": cluster_id, "image": image, "changed": image["changed"]}
+            result = {
+                "clusterId": cluster_id,
+                "image": image,
+                "changed": image["changed"],
+            }
             reason = image["data"]["sequence"][0].get("reason")
             if reason:
                 skipped.append(f"{cluster_id} ({reason})")
@@ -489,7 +569,9 @@ def run_host_clusters(
         return VcfUpgradeOrchestrator.result(changed, comment, clusters=results)
 
 
-def start_precheck(upgrade_id, domain_id, bundle_id, component_type, **kwargs):
+def start_precheck(
+    upgrade_id, domain_id=None, bundle_id=None, component_type=None, *, domain_name=None, **kwargs
+):
     """Query and trigger the selected upgrade checks.
 
     CLI Example:
@@ -500,6 +582,9 @@ def start_precheck(upgrade_id, domain_id, bundle_id, component_type, **kwargs):
     """
     orch = _orch(**kwargs)
     with orch.manager_lock():
+        domain_id = orch.provider.resolve_domain_id(
+            **_domain_selector(_u(), domain_id, domain_name)
+        )
         return orch.provider.start_precheck(upgrade_id, domain_id, bundle_id, component_type)
 
 
@@ -532,6 +617,8 @@ def run_sequence(
     target_version=None,
     domain_id=None,
     dry_run=False,
+    *,
+    domain_name=None,
     **kwargs,
 ):
     """Run/resume an explicitly ordered component sequence.
@@ -544,12 +631,12 @@ def run_sequence(
     """
     cfg = _u()
     sequence = components if components is not None else cfg.get("sequence")
-    target = target_version or cfg.get("target_build") or cfg.get("target_version")
+    target = _target(target_version, cfg)
     return _orch(**kwargs).sequence(
         sequence,
         target,
-        domain_id or cfg.get("domain_id"),
-        cfg.get("lifecycle"),
-        dry_run,
+        lifecycle=cfg.get("lifecycle"),
+        dry_run=dry_run,
         sync_depot=_sync_depot_enabled(cfg),
+        **_domain_selector(cfg, domain_id, domain_name),
     )

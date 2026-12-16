@@ -37,12 +37,12 @@ def bundle_downloaded(name, **kwargs):
 
 
 def upgrade_created(name, **kwargs):
-    """Ensure a matching upgrade exists; SDDC Manager creation can self-start."""
+    """Create a draft or submit an explicitly approved direct upgrade after prechecks."""
     return _call(name, "vcf_upgrade.create_upgrade", **kwargs)
 
 
 def upgrade_executed(name, upgrade_id, **kwargs):
-    """Explicitly execute an existing draft; prefer upgraded for automatic prechecks."""
+    """Verify and execute the selected draft after its prechecks pass."""
     return _call(name, "vcf_upgrade.execute_upgrade", upgrade_id=upgrade_id, **kwargs)
 
 

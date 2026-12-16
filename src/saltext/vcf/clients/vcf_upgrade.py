@@ -4,6 +4,9 @@ import ipaddress
 import logging
 import re
 import time
+from datetime import datetime
+from datetime import timezone
+from urllib.parse import urlsplit
 
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -50,6 +53,47 @@ def _version(value):
         if prefix != "0.0":
             raise CommandExecutionError("Unsupported image build layout")
     return tuple((list(parts[:4]) + [0] * 4)[:4]), build
+
+
+def validate_target_version(value):
+    if value == "latest":
+        return value
+    if not isinstance(value, str) or not value.strip() or _version(value)[1] is None:
+        raise CommandExecutionError("An exact target build or 'latest' is required")
+    return value
+
+
+def select_build(build, version):
+    if build is not None and version is not None:
+        build, version = validate_target_version(build), validate_target_version(version)
+        if build != version and (
+            "latest" in (build, version) or _version(build) != _version(version)
+        ):
+            raise CommandExecutionError("Conflicting target_build and target_version")
+    return version if build is None else build
+
+
+def validate_schedule(schedule, timestamp, *, required=False, future=False):
+    if schedule is None:
+        if required or timestamp is not None:
+            raise CommandExecutionError("Set schedule_for_later explicitly to approve execution")
+        return None
+    schedule = boolean(schedule, "schedule_for_later")
+    if not schedule:
+        if timestamp is not None:
+            raise CommandExecutionError("scheduled_timestamp requires schedule_for_later=true")
+        return False
+    try:
+        when = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise CommandExecutionError(
+            "scheduled_timestamp must be an ISO 8601 timestamp with timezone"
+        ) from exc
+    if when.utcoffset() is None:
+        raise CommandExecutionError("scheduled_timestamp must include a timezone")
+    if future and when <= datetime.now(timezone.utc):
+        raise CommandExecutionError("scheduled_timestamp must be in the future")
+    return True
 
 
 def _triplet(value):
@@ -137,12 +181,16 @@ class VcfUpgradeProvider:
         domain_id=None,
         current_version=None,
         min_bump="ANY",
+        *,
+        domain_name=None,
     ):
         component_type = _api_component(component_type)
         if min_bump not in {"MAJOR_OR_MINOR", "ANY"}:
             raise CommandExecutionError("min_bump must be MAJOR_OR_MINOR or ANY")
-        if not domain_id:
+        if domain_id is None and domain_name is None:
             domain_id = self.management_domain_id()
+        else:
+            domain_id = self.resolve_domain_id(domain_id, domain_name)
         current = current_version or self.current_domain_version(domain_id)
         releases = self.client.elements("/v1/releases", params={"includeOnlyCompatible": "true"})
         cur = tuple(
@@ -230,6 +278,11 @@ class VcfUpgradeProvider:
         return info
 
     def find_bundle(self, component_type, target_version=None, status=None, *, image_type):
+        if target_version == "latest":
+            bundle = self.latest_bundle(component_type, image_type)
+            if bundle and (status is None or bundle.get("downloadStatus") == status):
+                return bundle
+            return None
         component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = []
@@ -266,24 +319,30 @@ class VcfUpgradeProvider:
                 parts, build = _version(b.get("version"))
             except CommandExecutionError:
                 continue  # a bundle with a non-release version cannot be ranked
-            key = (parts, int(build) if str(build).isdigit() else 0)
+            key = (
+                parts,
+                int(build) if str(build).isdigit() else 0,
+                b.get("downloadStatus") == "SUCCESSFUL",
+            )
             if best is None or key > best_key:
                 best, best_key = b, key
         return best
 
-    def ensure_bundle_download(self, component_type, target_version=None, *, image_type):
-        existing = self.find_bundle(
-            component_type, target_version, "SUCCESSFUL", image_type=image_type
+    def ensure_bundle_download(self, component_type, target_version, *, image_type, bundle=None):
+        validate_target_version(target_version)
+        b = (
+            bundle
+            if bundle is not None
+            else self.find_bundle(component_type, target_version, image_type=image_type)
         )
-        if existing:
+        if b and b.get("downloadStatus") == "SUCCESSFUL":
             return {
                 "changed": False,
-                "bundleId": existing["id"],
-                "version": existing.get("version"),
+                "bundleId": b["id"],
+                "version": b.get("version"),
                 "downloadStatus": "SUCCESSFUL",
                 "alreadyDownloaded": True,
             }
-        b = self.find_bundle(component_type, target_version, None, image_type=image_type)
         if not b:
             raise CommandExecutionError(
                 f"No {component_type} bundle found for target {target_version}"
@@ -329,6 +388,22 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("Could not determine a unique management domain id")
         return _id(matches.pop(), "management domain id")
 
+    def resolve_domain_id(self, domain_id=None, domain_name=None):
+        if domain_id is not None:
+            return _id(domain_id, "domain_id")
+        if not isinstance(domain_name, str) or not domain_name.strip():
+            raise CommandExecutionError("A valid domain_id or nonempty domain_name is required")
+        matches = [
+            domain
+            for domain in self.client.elements("/v1/domains")
+            if domain.get("name") == domain_name
+        ]
+        if len(matches) != 1:
+            raise CommandExecutionError(
+                f"Expected one SDDC Manager domain named {domain_name!r}; found {len(matches)}"
+            )
+        return _id(matches[0].get("id"), "domain_id")
+
     def current_domain_version(self, domain_id):
         releases = self.client.elements("/v1/releases", {"domainId": _id(domain_id, "domain_id")})
         versions = {r.get("version") for r in releases if r.get("version")}
@@ -343,8 +418,11 @@ class VcfUpgradeProvider:
         domain_id=None,
         *,
         image_type,
+        domain_name=None,
     ):
-        domain_id = domain_id or self.management_domain_id()
+        validate_target_version(target_version)
+        domain_id = self.resolve_domain_id(domain_id, domain_name)
+        resource = self.resolve_upgrade_resource(domain_id, component_type)
         b = self.find_bundle(component_type, target_version, "SUCCESSFUL", image_type=image_type)
         if not b:
             raise CommandExecutionError("Target bundle is not downloaded successfully")
@@ -353,6 +431,8 @@ class VcfUpgradeProvider:
             "bundleId": b["id"],
             "targetVersion": b.get("version"),
             "releasedDate": b.get("releasedDate"),
+            "sddcManager": urlsplit(self.client.base_url).hostname,
+            "resourceId": resource,
         }
 
     def _completed_edge_upgrade(self, domain_id, bundle_id):
@@ -466,7 +546,7 @@ class VcfUpgradeProvider:
         target_version,
         component_type,
         draft_mode=None,
-        schedule_for_later=False,
+        schedule_for_later=None,
         scheduled_timestamp=None,
         cluster_id=None,
         personality_id=None,
@@ -505,7 +585,7 @@ class VcfUpgradeProvider:
         if not target_version:
             raise CommandExecutionError("target_version is required")
         _version(target_version)
-        schedule_for_later = boolean(schedule_for_later, "schedule_for_later")
+        schedule_for_later = validate_schedule(schedule_for_later, scheduled_timestamp)
         if draft_mode is None:
             draft_mode = component_type != "SDDC_MANAGER"
         draft_mode = boolean(draft_mode, "draft_mode")
@@ -513,10 +593,6 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("SDDC_MANAGER does not support draft mode")
         if component_type != "SDDC_MANAGER" and not draft_mode:
             raise CommandExecutionError("NSX, VCENTER and HOST require draft mode and prechecks")
-        if schedule_for_later and not scheduled_timestamp:
-            raise CommandExecutionError(
-                "scheduled_timestamp is required when schedule_for_later=true"
-            )
         resource_type = "CLUSTER" if component_type == "HOST" else "DOMAIN"
         if component_type == "HOST" and (not cluster_id or not personality_id):
             raise CommandExecutionError("HOST upgrade requires cluster_id and personality_id")
@@ -582,7 +658,7 @@ class VcfUpgradeProvider:
 
         if draft_mode:
             spec["upgradeNow"] = False
-        else:
+        elif schedule_for_later is not None:
             spec["upgradeNow"] = not schedule_for_later
             if schedule_for_later:
                 spec["scheduledTimestamp"] = scheduled_timestamp
@@ -654,6 +730,13 @@ class VcfUpgradeProvider:
             domain_id, bundle_id, target_version, component_type, **options
         )
         draft_mode = payload["draftMode"]
+        if not draft_mode:
+            validate_schedule(
+                options.get("schedule_for_later"),
+                options.get("scheduled_timestamp"),
+                required=True,
+                future=True,
+            )
         resp = self.client.post("/v1/upgrades", payload)
         task_id = resp.get("id")
         upgrade_id = None
@@ -675,9 +758,11 @@ class VcfUpgradeProvider:
             "response": resp,
         }
 
-    def execute_upgrade(self, upgrade_id, schedule_for_later=False, scheduled_timestamp=None):
+    def execute_upgrade(self, upgrade_id, schedule_for_later=None, scheduled_timestamp=None):
         _id(upgrade_id, "upgrade_id")
-        schedule_for_later = boolean(schedule_for_later, "schedule_for_later")
+        schedule_for_later = validate_schedule(
+            schedule_for_later, scheduled_timestamp, required=True
+        )
         status = str(self.upgrade_status(upgrade_id).get("status", "")).upper()
         if status in SUCCESS_UPGRADE | ACTIVE_UPGRADE:
             return {"changed": False, "upgradeStatus": status}
@@ -685,9 +770,8 @@ class VcfUpgradeProvider:
             raise CommandExecutionError(
                 f"Upgrade {upgrade_id} cannot execute from {status or 'UNKNOWN'}"
             )
+        validate_schedule(schedule_for_later, scheduled_timestamp, required=True, future=True)
         if schedule_for_later:
-            if not scheduled_timestamp:
-                raise CommandExecutionError("scheduled_timestamp is required")
             body = {"scheduledTimestamp": scheduled_timestamp, "upgradeNow": False}
         else:
             body = {"upgradeNow": True}
@@ -842,7 +926,11 @@ class VcfUpgradeProvider:
                 "NSX options",
             )
         if payload.get("resourceType") == "CLUSTER":
-            confirm(upgrade.get("parallelUpgrade"), payload["parallelUpgrade"], "parallelUpgrade")
+            confirm(
+                upgrade.get("parallelUpgrade"),
+                payload["parallelUpgrade"],
+                "parallelUpgrade",
+            )
             actual = upgrade["resourceUpgradeSpecs"][0]
             if actual.get("hostsToUpgrade"):
                 raise CommandExecutionError(f"Upgrade {upgrade['id']} targets a subset of hosts")
@@ -852,14 +940,27 @@ class VcfUpgradeProvider:
                 expected["esxUpgradeOptionsSpec"],
                 "ESX options",
             )
-            confirm(actual.get("personalitySpec"), expected["personalitySpec"], "personalitySpec")
+            confirm(
+                actual.get("personalitySpec"),
+                expected["personalitySpec"],
+                "personalitySpec",
+            )
 
-    def find_precheck(self, upgrade_id, domain_id, bundle_id, component_type):
+    def find_precheck(self, upgrade_id, domain_id, bundle_id, component_type, *, resource_id=None):
         component_type = _api_component(component_type)
         target = self._component_to_version(bundle_id, component_type)
         release = (
             ".".join(map(str, _version(target)[0])) if component_type == "SDDC_MANAGER" else target
         )
+        identities = None
+        if resource_id is not None:
+            appliance, fqdn = self._appliance_resource(domain_id, component_type)
+            if fqdn != resource_id:
+                raise CommandExecutionError(
+                    "Precheck appliance no longer matches the selected target"
+                )
+            identities = {resource_id, appliance.get("id")}
+            identities.discard(None)
         rows = self.client.get("/v1/system/check-sets", params={"domainId": domain_id})
         if not isinstance(rows, list):
             raise CommandExecutionError("Malformed check-set history")
@@ -873,13 +974,19 @@ class VcfUpgradeProvider:
                 raise CommandExecutionError(
                     f"Cannot confirm resource for check set {row.get('id')}"
                 )
-            if upgrade_id and not resources and meta.get("targetVersion") == target:
+            if (
+                upgrade_id
+                and not resources
+                and resource_id is None
+                and meta.get("targetVersion") == target
+            ):
                 matches.append(row)
                 continue
             if not any(
                 r.get("type") == component_type
                 and r.get("domainId") == domain_id
                 and r.get("targetVersion") == target
+                and (identities is None or r.get("id") in identities)
                 for r in resources
             ):
                 continue
@@ -932,7 +1039,10 @@ class VcfUpgradeProvider:
                 {
                     "name": image_name,
                     "uploadMode": "REFERRED",
-                    "uploadSpecReferredMode": {"vCenterId": vcenter_id, "clusterId": cluster_id},
+                    "uploadSpecReferredMode": {
+                        "vCenterId": vcenter_id,
+                        "clusterId": cluster_id,
+                    },
                 },
             )
         self.client.wait_task(_id(task.get("id"), "personality import task ID"), 900, 10)
@@ -956,52 +1066,69 @@ class VcfUpgradeProvider:
             f"Bundle {bundle_id} has no {component_type} component target version"
         )
 
-    def _precheck_resource_id(self, domain_id, component_type):
-        if component_type in {"HOST", "HCX"}:
-            return None
+    def resolve_upgrade_resource(self, domain_id, component_type, cluster_id=None):
+        component_type = _api_component(component_type)
+        domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        if domain.get("id") != domain_id:
+            raise CommandExecutionError(f"Cannot verify selected domain {domain_id}")
+        if component_type == "HOST":
+            if cluster_id is None:
+                return domain_id
+            cluster = self.client.get(f"/v1/clusters/{_id(cluster_id, 'cluster_id')}")
+            if (cluster.get("domain") or {}).get("id") != domain_id:
+                raise CommandExecutionError("HOST cluster does not belong to the selected domain")
+            return cluster_id
+        if component_type == "HCX":
+            return domain_id
+        resource, fqdn = self._appliance_resource(domain_id, component_type, domain)
         if component_type == "SDDC_MANAGER":
-            managers = [
-                x
-                for x in self.client.elements("/v1/sddc-managers")
-                if (x.get("domain") or {}).get("id") == domain_id
-            ]
-            if len(managers) > 1:
+            host = urlsplit(self.client.base_url).hostname
+            addresses = {
+                value.rstrip(".").lower() for value in (fqdn, resource.get("ipAddress")) if value
+            }
+            if not host or host.rstrip(".").lower() not in addresses:
                 raise CommandExecutionError(
-                    f"Ambiguous SDDC Manager precheck resources in domain {domain_id}"
+                    f"Connected SDDC Manager does not match {fqdn} in domain {domain_id}"
                 )
-            rid = managers[0].get("fqdn") if managers else None
-            if not rid:
-                raise CommandExecutionError(
-                    f"Unable to resolve check-set resourceId for {component_type} "
-                    f"in domain {domain_id}"
-                )
-            return rid
-        d = self.client.get(f"/v1/domains/{domain_id}")
-        if component_type == "NSX_T_MANAGER":
-            rid = (d.get("nsxtCluster") or {}).get("vipFqdn")
-        elif component_type == "VCENTER":
-            vcs = d.get("vcenters") or []
-            if len(vcs) > 1:
-                raise CommandExecutionError(
-                    f"Ambiguous vCenter precheck resources in domain {domain_id}"
-                )
-            rid = vcs[0].get("fqdn") if vcs else None
         else:
-            raise CommandExecutionError(
-                f"Separate check-set precheck is not used for {component_type}"
-            )
-        if not rid:
-            raise CommandExecutionError(
-                f"Unable to resolve check-set resourceId for {component_type} in domain {domain_id}"
-            )
-        return rid
+            _id(resource.get("id"), f"{component_type} inventory id")
+        return fqdn
 
-    def start_precheck(self, upgrade_id, domain_id, bundle_id, component_type):
+    def _appliance_resource(self, domain_id, component_type, domain=None):
+        if component_type == "SDDC_MANAGER":
+            resources = [
+                row
+                for row in self.client.elements("/v1/sddc-managers")
+                if (row.get("domain") or {}).get("id") == domain_id
+            ]
+        else:
+            if domain is None:
+                domain = self.client.get(f"/v1/domains/{domain_id}")
+            if component_type == "NSX_T_MANAGER":
+                resources = [domain.get("nsxtCluster") or {}]
+            else:
+                resources = domain.get("vcenters") or []
+        if len(resources) != 1:
+            raise CommandExecutionError(
+                f"Expected one {component_type} resource in domain {domain_id}"
+            )
+        resource = resources[0]
+        field = "vipFqdn" if component_type == "NSX_T_MANAGER" else "fqdn"
+        return resource, _id(resource.get(field), f"{component_type} {field}")
+
+    def start_precheck(self, upgrade_id, domain_id, bundle_id, component_type, *, resource_id=None):
         component_type = _api_component(component_type)
         to_version = self._component_to_version(bundle_id, component_type)
         entry = {"resourceType": component_type, "resourceTargetVersion": to_version}
-        rid = self._precheck_resource_id(domain_id, component_type)
-        if rid is not None:
+        rid = None
+        if component_type not in {"HOST", "HCX"}:
+            appliance, rid = self._appliance_resource(domain_id, component_type)
+            if resource_id is not None and resource_id != rid:
+                raise CommandExecutionError(
+                    "Precheck appliance no longer matches the selected target"
+                )
+            identities = {rid, appliance.get("id")}
+            identities.discard(None)
             entry["resourceId"] = rid
         q = self.client.post(
             "/v1/system/check-sets/queries",
@@ -1014,11 +1141,16 @@ class VcfUpgradeProvider:
         resources = q.get("resources") or []
         if not query_id or not resources:
             raise CommandExecutionError("Check-set query did not resolve target state")
-        if component_type == "SDDC_MANAGER":
-            # The query can also return the domain's compatibility check.
-            resources = [r for r in resources if r.get("resourceType") == component_type]
-            if not resources:
-                raise CommandExecutionError("Check-set query returned no SDDC Manager resource")
+        if rid is not None:
+            resources = [
+                r
+                for r in resources
+                if r.get("resourceType") == component_type and r.get("resourceId") in identities
+            ]
+            if len(resources) != 1:
+                raise CommandExecutionError(
+                    f"Check-set query did not return the selected {component_type} resource"
+                )
         trigger_resources = []
         for resource in resources:
             checks = [

@@ -27,7 +27,8 @@ saltext.vcf:
     # Illustrative value: replace with a discovered, supported exact build.
     target_build: "9.1.0-12345678"
     component_type: SDDC_MANAGER
-    # domain_id: optional; otherwise resolve the MANAGEMENT domain
+    domain_name: example-management-domain
+    schedule_for_later: false # Explicitly approve immediate execution
     lifecycle:
       bundle_timeout_seconds: 14400
       precheck_timeout_seconds: 7200
@@ -37,7 +38,13 @@ saltext.vcf:
 
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
-under the common `saltext.vcf:vcf_upgrade` key.
+under the common `saltext.vcf:vcf_upgrade` key. Wherever the upgrade spec accepts
+`domain_id`, it also accepts `domain_name` in the same mapping. Use the exact name
+shown in SDDC Manager. `domain_id` wins when both keys are set in the same mapping.
+Set `target_version=latest` in a
+call or `target_build: latest` in pillar to select the newest matching depot
+bundle. A workflow resumes a matching unfinished upgrade before selecting a new
+bundle. An omitted target fails validation.
 
 ## Discover, preview, and execute
 
@@ -49,8 +56,12 @@ salt-call state.single vcf_upgrade.upgraded name=management-upgrade test=true
 salt-call state.single vcf_upgrade.upgraded name=management-upgrade
 ```
 
-Release discovery includes patch versions by default. Pass `min_bump=MAJOR_OR_MINOR` to filter them out. It does not establish a supported upgrade
-path; confirm that against the source and target release documentation.
+Release discovery lists compatible VCF release records that are newer than the
+current domain release, comparing the first four version components. The default
+`min_bump=ANY` includes newer releases within the same major and minor version;
+`MAJOR_OR_MINOR` filters those out. Build-only differences are not compared.
+This is not an inventory of component patches and does not establish a supported
+upgrade path; confirm that against the source and target release documentation.
 Pass both the component and image type to `list_bundle_builds`, `download_bundle`,
 and `plan`. Use the exact image type advertised by the depot. Upgrade workflows
 request `PATCH` for the component being upgraded.
@@ -61,33 +72,40 @@ It rejects ambiguous builds, unrelated HOST clusters, and failed prechecks.
 Read-only states and dry runs submit no upgrades. A dry run
 still needs API access and valid configuration; it does not run actual prechecks.
 
-SDDC Manager creation uses `draftMode=false` and commits execution timing
-immediately. Calling `create_upgrade` or its state for SDDC Manager can start
-the upgrade, so `upgraded`/`sequence_completed` run and enforce the check-set
-precheck *before* creating it; a failed precheck blocks creation, and a rerun
-starts a fresh precheck. NSX, vCenter, and HOST use drafts, check-set selection
-and polling, then execution. `execute_upgrade` is an explicit low-level commit operation;
-use `upgraded`/`sequence_completed` to enforce the automatic precheck workflow.
+SDDC Manager upgrades use direct submission. The workflow runs prechecks before
+submitting them. NSX, vCenter and HOST use drafts and prechecks before execution.
+
+`execute_upgrade` verifies that the upgrade ID matches the requested component,
+domain and resolved build, then runs or verifies its prechecks before committing the
+draft. Provide those values through the call or the existing upgrade pillar. A
+precheck-only operation and draft creation can omit execution timing.
 
 ## Explicit component sequencing
 
-Set `saltext.vcf:vcf_upgrade:sequence` to the order approved for your release
-and environment. There is no implicit whole-VCF sequence. Each entry can use
-its own `target_build`, `domain_id`, and `options`.
+List the components approved for your release and environment in
+`saltext.vcf:vcf_upgrade:sequence`. Supply each component's exact build or
+`latest`, along with its execution timing. A sequence entry with either `domain_id`
+or `domain_name` uses its own selector. Entries with neither inherit the selector
+from `vcf_upgrade`.
 
 ```yaml
 saltext.vcf:
   vcf_upgrade:
+    domain_id: REPLACE_SDDC_MANAGER_DOMAIN_UUID
     sequence:
       - type: NSX_T_MANAGER
         target_build: "9.1.0-12345678"
+        schedule_for_later: false
         options:
           nsx_mp_upgrade: true
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
+        domain_name: example-workload-domain
         target_build: "9.1.0-12345678"
+        schedule_for_later: false
       - type: HOST
         target_build: "9.1.0-12345678"
+        schedule_for_later: false
         clusters:
           - name: management
             cluster_id: REPLACE_CLUSTER_UUID
@@ -107,16 +125,18 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-using SDDC Manager inventory. The SLS skips unconfigured components, components without
-a matching upgrade bundle, components absent from the domain and components already at
-the target. A rerun resumes where the last run stopped. The
+using SDDC Manager inventory. The SLS can skip unconfigured components, missing
+bundles, and components already at the target. If an upgrade targets SDDC Manager,
+NSX, or vCenter, validation must resolve that appliance in the selected domain.
+A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the
 [formula configuration](../../vcf-infra/vcf-upgrade/README.md#esxi-image-configuration).
 
-`schedule_for_later` requires a timestamp;
-monitoring remains bounded by `upgrade_timeout_seconds`, so a distant schedule
-can time out locally without cancelling the remote upgrade.
+Set `schedule_for_later: false` to approve an immediate start. For a scheduled
+start, set `schedule_for_later: true` and supply a future, timezone-qualified
+`scheduled_timestamp`. Monitoring remains bounded by `upgrade_timeout_seconds`,
+so a distant schedule can time out locally while the remote upgrade remains scheduled.
 
 ## Resume and recovery
 
