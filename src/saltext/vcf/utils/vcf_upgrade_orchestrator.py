@@ -17,6 +17,7 @@ from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
+from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -224,10 +225,8 @@ class VcfUpgradeOrchestrator:
             False,
         )
         if result.get("failed"):
-            names = [
-                i["validationName"] for i in result.get("issues", []) if i.get("validationName")
-            ]
-            raise CommandExecutionError(f"Precheck failed ({check}): {', '.join(names)}")
+            detail = _precheck_issue_summary(result.get("issues"))
+            raise CommandExecutionError(f"Precheck failed ({check}): {detail}")
         return changed
 
     @staticmethod

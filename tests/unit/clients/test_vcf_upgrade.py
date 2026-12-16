@@ -479,6 +479,66 @@ def test_info_error_codes_do_not_fail_a_successful_precheck(provider):
     assert result["failed"] is False and result["issues"] == []
 
 
+def test_precheck_reports_importance_and_severity_for_each_finding(provider):
+    provider.client.get.return_value = {
+        "status": "COMPLETED_WITH_SUCCESS",
+        "validationResult": {
+            "errorCode": "aggregate",
+            "context": {"severity": "ERROR"},
+            "nestedErrors": [
+                {
+                    "errorCode": "backup.error",
+                    "context": {
+                        "severity": "ERROR",
+                        "importanceLevel": "CRITICAL",
+                        "validationName": "vCenter backup",
+                        "validationStatus": "VALIDATION_FAILED",
+                    },
+                    "message": "Backup missing",
+                    "remediationMessage": "Perform a backup",
+                },
+                {
+                    "errorCode": "bundle.warning",
+                    "context": {
+                        "severity": "WARNING",
+                        "importanceLevel": "WARNING",
+                        "validationName": "Upgrade bundle validation",
+                    },
+                },
+            ],
+        },
+    }
+    result = provider.precheck_status("run-1")
+    backup = next(i for i in result["issues"] if i.get("validationName") == "vCenter backup")
+    assert backup["importanceLevel"] == "CRITICAL"
+    assert backup["validationStatus"] == "VALIDATION_FAILED"
+    assert backup["remediationMessage"] == "Perform a backup"
+    with pytest.raises(ERROR) as exc:
+        provider.wait_precheck("run-1", timeout=1, interval=0.01)
+    assert "vCenter backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "Upgrade bundle validation (severity=WARNING, importance=WARNING)" in str(exc.value)
+
+
+def test_orchestrator_precheck_failure_distinguishes_warnings(workflow):
+    orch, provider = workflow
+    provider.wait_precheck.return_value = {
+        "failed": True,
+        "issues": [
+            {"severity": "ERROR", "importanceLevel": "CRITICAL", "validationName": "backup"},
+            {"severity": "WARNING", "importanceLevel": "WARNING", "validationName": "bundle"},
+        ],
+    }
+    with pytest.raises(ERROR) as exc:
+        orch._precheck(
+            None,
+            {"domainId": "d", "bundleId": "b"},
+            "VCENTER",
+            {"precheck_timeout_seconds": 10, "poll_interval_seconds": 1},
+        )
+    assert "backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "bundle (severity=WARNING, importance=WARNING)" in str(exc.value)
+
+
 def test_error_severity_error_code_still_fails(provider):
     provider.client.get.return_value = {
         "status": "COMPLETED_WITH_SUCCESS",
@@ -604,9 +664,11 @@ def test_sddc_manager_failed_precheck_blocks_create_and_rerun_starts_fresh(workf
     orch, obj = workflow
     obj.wait_precheck.return_value = {
         "failed": True,
-        "issues": [{"validationName": "Disk space"}],
+        "issues": [
+            {"validationName": "Disk space", "severity": "ERROR", "importanceLevel": "CRITICAL"}
+        ],
     }
-    with pytest.raises(orchestration.CommandExecutionError, match="Disk space"):
+    with pytest.raises(ERROR, match=r"Disk space \(severity=ERROR, importance=CRITICAL\)"):
         orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
     obj.create_upgrade.assert_not_called()
     obj.wait_precheck.return_value = {"failed": False}
