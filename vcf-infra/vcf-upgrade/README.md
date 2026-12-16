@@ -190,6 +190,7 @@ Set `domain_name` or `domain_id` only in `vcf_upgrade` configuration.
 All sequence components use that domain. If both are set, `domain_id` takes precedence.
 Set `schedule_for_later: false` to approve immediate execution, or
 set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
+Set `draft_mode: false` on a vCenter entry to submit it directly after prechecks.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.

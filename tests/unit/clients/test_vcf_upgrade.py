@@ -1629,6 +1629,67 @@ def test_sddc_manager_precheck_step_never_creates_the_upgrade(workflow):
     assert _stage(orch, "SDDC_MANAGER", "report")["data"]["sequence"][0]["status"] == "COMPLETED"
 
 
+DIRECT_FLOW = ["precheck", "create"]
+DRAFT_FLOW = ["create", "precheck", "execute"]
+
+
+def _vcenter_flow(orch, provider, draft_mode):
+    provider.create_upgrade.side_effect = lambda **kwargs: {
+        "upgradeId": "upgrade-1",
+        "draftModeUsed": kwargs["draft_mode"] is not False,
+    }
+    order = Mock()
+    order.attach_mock(provider.wait_precheck, "precheck")
+    order.attach_mock(provider.create_upgrade, "create")
+    order.attach_mock(provider.execute_upgrade, "execute")
+    result = _run_sequence(orch, [{"type": "VCENTER", "draft_mode": draft_mode}])
+    assert result["data"]["sequence"][0]["status"] == "COMPLETED"
+    return [call[0] for call in order.mock_calls]
+
+
+@pytest.mark.parametrize(
+    "draft_mode,flow",
+    [(None, DRAFT_FLOW), (True, DRAFT_FLOW), (False, DIRECT_FLOW), ("false", DIRECT_FLOW)],
+)
+def test_vcenter_draft_mode_selects_submission_flow(workflow, draft_mode, flow):
+    orch, provider = workflow
+    assert _vcenter_flow(orch, provider, draft_mode) == flow
+
+
+@pytest.mark.parametrize("ctype", ["NSX_T_MANAGER", "HCX", "HOST"])
+def test_only_vcenter_can_skip_the_draft(workflow, ctype):
+    orch, provider = workflow
+    with pytest.raises(ERROR, match="NSX, HCX and HOST require drafts"):
+        _run_sequence(orch, [{"type": ctype, "draft_mode": False}], stage="validate")
+    provider.create_upgrade.assert_not_called()
+
+
+def test_vcenter_direct_precheck_failure_never_starts_upgrade(workflow):
+    orch, obj = workflow
+    obj.wait_precheck.return_value = {"failed": True, "issues": []}
+    with pytest.raises(ERROR, match="Precheck failed"):
+        _run_sequence(orch, [{"type": "VCENTER", "draft_mode": False}], "9.1.0-123")
+    obj.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status,stage,match",
+    [
+        ("DRAFT", "precheck", "draft_mode=False conflicts"),
+        ("DRAFT", "upgrade", "draft_mode=False conflicts"),
+        ("DRAFT", "all", "draft_mode=False conflicts"),
+        ("PENDING", "precheck", "cannot confirm its precheck state"),
+    ],
+)
+def test_vcenter_direct_mode_rejects_recovered_upgrade(workflow, status, stage, match):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {"id": "upgrade-1", "status": status}
+    with pytest.raises(ERROR, match=match):
+        _run_sequence(orch, [{"type": "VCENTER", "draft_mode": False}], stage=stage)
+    provider.start_precheck.assert_not_called()
+    provider.execute_upgrade.assert_not_called()
+
+
 def test_upgrade_step_alone_still_prechecks_first(workflow):
     orch, obj = workflow
     obj.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}

@@ -116,7 +116,9 @@ Read-only states and dry runs submit no upgrades. A dry run
 still needs API access and valid configuration; it does not run actual prechecks.
 
 SDDC Manager upgrades use direct submission. The workflow runs prechecks before
-submitting them. NSX, vCenter and HOST use drafts and prechecks before execution.
+submitting them. NSX and HOST use drafts and prechecks before execution. vCenter
+uses a draft by default. Set `draft_mode: false` explicitly to use direct
+submission after prechecks.
 
 `execute_upgrade` verifies that the upgrade ID matches the requested component,
 domain and resolved build, then runs or verifies its prechecks before committing the

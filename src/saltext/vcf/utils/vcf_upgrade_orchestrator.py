@@ -250,6 +250,16 @@ class VcfUpgradeOrchestrator:
         status = remote.get("status") if remote else None
         uid = remote["id"] if remote else None
         if remote:
+            if ctype == "VCENTER" and spec.get("draft_mode") is False:
+                if status == "DRAFT":
+                    raise CommandExecutionError(
+                        f"VCENTER upgrade {uid} is a draft; draft_mode=False conflicts with "
+                        "the existing upgrade"
+                    )
+                if status == "PENDING" and stage == "precheck":
+                    raise CommandExecutionError(
+                        f"VCENTER upgrade {uid} is pending; cannot confirm its precheck state"
+                    )
             self.provider.validate_recovered_options(remote, spec["payload"])
             result["upgradeId"] = uid
             if status in SUCCESS_UPGRADE:
@@ -314,7 +324,7 @@ class VcfUpgradeOrchestrator:
                 bundle=spec["bundle"],
             )
             result["changed"] = downloaded["changed"]
-            if ctype == "SDDC_MANAGER":
+            if ctype == "SDDC_MANAGER" or (ctype == "VCENTER" and spec.get("draft_mode") is False):
                 result["changed"] |= self._precheck(None, plan, ctype, life)
                 if stage == "precheck":
                     return dict(result, status="PRECHECK_COMPLETED")
@@ -351,7 +361,11 @@ class VcfUpgradeOrchestrator:
             status = "PENDING" if created["draftModeUsed"] else "IN_PROGRESS"
         if create_only:
             return result
-        if status in {"DRAFT", "PENDING"} and ctype != "SDDC_MANAGER":
+        if (
+            status in {"DRAFT", "PENDING"}
+            and ctype != "SDDC_MANAGER"
+            and spec.get("draft_mode") is not False
+        ):
             self.provider.wait_draft(
                 uid, life["precheck_timeout_seconds"], life["poll_interval_seconds"]
             )
@@ -414,9 +428,15 @@ class VcfUpgradeOrchestrator:
             target = spec.get("target_version")
             spec["target_version"] = validate_target_version(target)
             draft = spec.get("draft_mode")
-            if draft is not None and boolean(draft) != (spec["type"] != "SDDC_MANAGER"):
+            if draft is not None:
+                spec["draft_mode"] = draft = boolean(draft)
+            if (
+                draft is not None
+                and spec["type"] != "VCENTER"
+                and draft != (spec["type"] != "SDDC_MANAGER")
+            ):
                 raise CommandExecutionError(
-                    "SDDC_MANAGER requires direct mode; other components require drafts"
+                    "SDDC_MANAGER requires direct mode; NSX, HCX and HOST require drafts"
                 )
             options = dict(spec.get("options") or {})
             spec["options"] = options
@@ -540,7 +560,7 @@ class VcfUpgradeOrchestrator:
         if stage == "execute" and len(expanded) != 1:
             raise CommandExecutionError("Executing a draft requires one component")
         for spec in expanded:
-            direct = spec["type"] == "SDDC_MANAGER"
+            direct = spec["type"] == "SDDC_MANAGER" or spec.get("draft_mode") is False
             spec["requires_timing"] = spec.get("require_execution_approval") or (
                 stage in {"all", "upgrade", "execute"} and (not create_only or direct)
             )

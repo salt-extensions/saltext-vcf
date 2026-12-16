@@ -767,8 +767,9 @@ class VcfUpgradeProvider:
         draft_mode = boolean(draft_mode, "draft_mode")
         if component_type == "SDDC_MANAGER" and draft_mode:
             raise CommandExecutionError("SDDC_MANAGER does not support draft mode")
-        if component_type != "SDDC_MANAGER" and not draft_mode:
-            raise CommandExecutionError("NSX, VCENTER and HOST require draft mode and prechecks")
+        # Direct vCenter creation starts the upgrade. The orchestrator runs the precheck first.
+        if component_type not in {"SDDC_MANAGER", "VCENTER"} and not draft_mode:
+            raise CommandExecutionError("NSX and HOST require draft mode and prechecks")
         resource_type = "CLUSTER" if component_type == "HOST" else "DOMAIN"
         if component_type == "HOST" and (not cluster_id or not personality_id):
             raise CommandExecutionError("HOST upgrade requires cluster_id and personality_id")
