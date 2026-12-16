@@ -241,9 +241,7 @@ def test_create_payloads(provider, component):
     elif component == "NSX_T_MANAGER":
         assert payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"] == "nsx.test"
     elif component == "VCENTER":
-        assert payload["vcenterUpgradeUserInputSpecs"] == [
-            {"resourceId": "domain-1", "upgradeMechanism": "InPlace"}
-        ]
+        assert "vcenterUpgradeUserInputSpecs" not in payload
     else:
         assert (
             payload["resourceUpgradeSpecs"][0]["personalitySpec"]["personalityId"]
@@ -257,7 +255,6 @@ def _rdu_payload(provider, **options):
         "bundle-1",
         "9.1.0-123",
         "VCENTER",
-        vcenter_upgrade_mechanism="ReducedDowntimeMigration",
         **options,
     )["vcenterUpgradeUserInputSpecs"][0]["temporaryNetwork"]
 
@@ -278,8 +275,24 @@ def test_vcenter_rdu_static_network_payload(provider):
     }
 
 
+def test_vcenter_mechanism_is_selected_by_sddc_manager(provider):
+    payload = provider.build_upgrade_payload("domain-1", "bundle-1", "9.1.0-123", "VCENTER")
+    assert "vcenterUpgradeUserInputSpecs" not in payload
+
+
+def test_vcenter_network_options_do_not_override_server_mechanism(provider):
+    payload = provider.build_upgrade_payload(
+        "domain-1", "bundle-1", "9.0.0.0.24755230", "VCENTER",
+        vcenter_network_mode="STATIC", vcenter_temporary_ip="10.0.0.5",
+        vcenter_temporary_subnet_mask="255.255.255.0", vcenter_temporary_gateway="10.0.0.1",
+    )
+    assert "upgradeMechanism" not in payload["vcenterUpgradeUserInputSpecs"][0]
+
+
 def test_vcenter_rdu_automatic_network_payload(provider):
-    assert _rdu_payload(provider) == {"networkMode": "AUTOMATIC"}
+    assert _rdu_payload(provider, vcenter_network_mode="AUTOMATIC") == {
+        "networkMode": "AUTOMATIC"
+    }
 
 
 @pytest.mark.parametrize(

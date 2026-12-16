@@ -87,8 +87,6 @@ saltext.vcf:
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
         target_build: "9.1.0-12345678"
-        options:
-          vcenter_upgrade_mechanism: InPlace
       - type: HOST
         target_build: "9.1.0-12345678"
         clusters:
