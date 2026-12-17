@@ -51,6 +51,9 @@ bundle. Each enabled component requires an explicit exact build or `latest`.
 Set `target_release` to the domain's VCF release, such as `9.0.0.0`, without a
 component build. Each sequence entry's `target_version` selects that component's
 build or explicit `latest`. There is no default release or component target.
+The upgrade SLS files use `target_release` as the desired saved release for the
+selected domain, including the standalone SDDC Manager upgrade. If the saved
+target differs, SDDC Manager must validate the new target before Salt saves it.
 
 To read the domain release target currently saved in SDDC Manager:
 
@@ -97,7 +100,9 @@ This is not an inventory of component patches and does not establish a supported
 upgrade path; confirm that against the source and target release documentation.
 Pass both the component and image type to `list_bundle_builds`, `download_bundle`,
 and `plan`. Use the exact image type advertised by the depot. Upgrade workflows
-request `PATCH` for the component being upgraded.
+request `PATCH` for the component being upgraded. For an SDDC Manager bundle
+whose component reports `UNKNOWN`, Salt verifies the bundle ID and exact
+component version against the release catalog's PATCH entries.
 
 ## Preview and execute
 
@@ -182,9 +187,10 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-using SDDC Manager inventory. The SLS can skip unconfigured components, missing
-bundles, and components already at the target. If an upgrade targets SDDC Manager,
-NSX, or vCenter, validation must resolve that appliance in the selected domain.
+using SDDC Manager inventory. The SLS can skip unconfigured components, components
+absent from the domain, and components already at the target when the target bundle
+is still listed. Validation fails when an applicable component has no matching PATCH
+bundle.
 A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the

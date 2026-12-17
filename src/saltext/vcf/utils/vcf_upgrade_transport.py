@@ -189,11 +189,11 @@ class SddcManagerClient:
     def patch(self, path, body=None, expected=(200, 202)):
         return self._request_raw("PATCH", path, json=body, expected=expected)
 
-    def elements(self, path, params=None):
-        """Read every page using VCF's zero-based page metadata."""
+    def elements(self, path, params=None, *, first_page=0):
+        """Read every page using the endpoint's page numbering."""
         params = dict(params or {})
         out = []
-        page = 0
+        page = first_page
         while True:
             data = self.get(path, params=params or None)
             rows = data.get("elements")
@@ -202,12 +202,12 @@ class SddcManagerClient:
             out.extend(rows)
             metadata = data.get("pageMetadata") or {}
             total = int(metadata.get("totalPages", 1))
-            if page + 1 >= total:
+            if page - first_page + 1 >= total:
                 return out
             if not rows or int(metadata.get("pageNumber", page)) != page:
                 raise CommandExecutionError(f"Invalid pagination in {path}")
             page += 1
-            params["pageNumber"] = page
+            params = {**params, "pageNumber": page}
 
     def get_task(self, task_id):
         return self.get(f"/v1/tasks/{task_id}")

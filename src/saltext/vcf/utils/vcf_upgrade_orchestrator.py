@@ -18,6 +18,7 @@ from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
 from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
+from saltext.vcf.clients.vcf_upgrade import bundle_target_version
 from saltext.vcf.clients.vcf_upgrade import validate_schedule
 from saltext.vcf.clients.vcf_upgrade import validate_target_version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
@@ -521,7 +522,12 @@ class VcfUpgradeOrchestrator:
         expected_upgrade_id=None,
         domain_name=None,
     ):
-        with self.manager_lock(read_only=boolean(dry_run) or stage in {"validate", "report"}):
+        read_only = (
+            boolean(dry_run)
+            or stage == "report"
+            or (stage == "validate" and not boolean(sync_depot))
+        )
+        with self.manager_lock(read_only=read_only):
             return self._sequence(
                 components,
                 domain_id=domain_id,
@@ -595,6 +601,8 @@ class VcfUpgradeOrchestrator:
                 spec.get("scheduled_timestamp"),
                 required=spec["requires_timing"],
             )
+        results = []
+        scoped = []
         for spec in expanded:
             if spec["type"] == "HOST" and "cluster_name" in spec["options"]:
                 name = spec["options"].pop("cluster_name")
@@ -607,12 +615,22 @@ class VcfUpgradeOrchestrator:
                     if personality_id is None:
                         raise CommandExecutionError(f"No personality named {name!r} found")
                     spec["options"]["personality_id"] = personality_id
-            spec["resource_id"] = self.provider.resolve_upgrade_resource(
-                domain, spec["type"], spec["options"].get("cluster_id")
-            )
-        if boolean(sync_depot) and not dry_run and stage not in {"report", "execute"}:
+            ctype = spec["type"]
+            cluster = spec["options"].get("cluster_id")
+            try:
+                spec["resource_id"] = self.provider.resolve_upgrade_resource(domain, ctype, cluster)
+            except CommandExecutionError:
+                if not boolean(spec.get("skip_inapplicable", False)):
+                    raise
+                reason = self.provider.component_absence_reason(ctype, domain, cluster)
+                if not reason:
+                    raise
+                results.append({"component": spec["name"], "reason": reason, "skipped": True})
+                continue
+            scoped.append(spec)
+        if scoped and boolean(sync_depot) and not dry_run and stage not in {"report", "execute"}:
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
-        for spec in expanded:
+        for spec in scoped:
             if spec["target_version"] == "latest":
                 spec["active_bundle"] = self.provider.active_bundle(
                     domain, spec["type"], spec["options"]
@@ -621,33 +639,32 @@ class VcfUpgradeOrchestrator:
                     validate_schedule(
                         spec["schedule_for_later"], spec.get("scheduled_timestamp"), future=True
                     )
-        results = []
         pending = []
-        for spec in expanded:
+        for spec in scoped:
             ctype = spec["type"]
             target = spec["target_version"]
             bundle = spec.get("active_bundle")
             if bundle is None:
                 bundle = self.provider.find_bundle(ctype, target, image_type="PATCH")
-            spec["bundle"] = bundle
             skip = boolean(spec.get("skip_inapplicable", False))
             if not bundle:
                 if skip:
-                    results.append(
-                        {
-                            "component": spec["name"],
-                            "skipped": True,
-                            "reason": f"no upgrade bundle in the depot for target {target}"
-                            if target
-                            else "no upgrade bundle in the depot",
-                        }
+                    reason = self.provider.component_absence_reason(
+                        ctype, domain, spec["options"].get("cluster_id")
                     )
-                    continue
-                raise CommandExecutionError(f"No bundle found for {spec['name']}")
+                    if reason:
+                        results.append(
+                            {"component": spec["name"], "reason": reason, "skipped": True}
+                        )
+                        continue
+                raise CommandExecutionError(
+                    f"{spec['name']}: no matching PATCH bundle in the depot for target {target}"
+                )
+            spec["bundle"] = bundle
             plan = {
                 "domainId": domain,
                 "bundleId": bundle["id"],
-                "targetVersion": bundle["version"],
+                "targetVersion": bundle_target_version(bundle),
                 "resourceId": spec["resource_id"],
                 "sddcManager": urlsplit(self.provider.client.base_url).hostname,
             }
@@ -675,7 +692,7 @@ class VcfUpgradeOrchestrator:
                 reason = self.provider.inapplicable_reason(
                     ctype,
                     domain,
-                    bundle["version"],
+                    plan["targetVersion"],
                     options.get("cluster_id"),
                     bundle_id=bundle["id"],
                 )
@@ -715,7 +732,7 @@ class VcfUpgradeOrchestrator:
             spec["payload"] = self.provider.build_upgrade_payload(
                 domain,
                 bundle["id"],
-                bundle["version"],
+                plan["targetVersion"],
                 ctype,
                 draft_mode=spec.get("draft_mode"),
                 schedule_for_later=spec.get("schedule_for_later"),

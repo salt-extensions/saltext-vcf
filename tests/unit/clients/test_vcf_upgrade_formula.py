@@ -1,7 +1,6 @@
 """Compile and execute formula requisites with Salt and stubbed upgrade operations."""
 
 from copy import deepcopy
-from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -180,14 +179,18 @@ def test_shared_personality_option_skips_image_import(formula):
     assert set(host_stages(chunks)) == HOST_STAGES
 
 
-@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items())[1:])
+@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
 def test_standalone_components_require_preparation_before_all_work(formula, ctype, slug):
-    engine, _, chunks = formula(f"vcf-upgrade.{slug}", [component(ctype)])
-    assert sum(chunk["__id__"] == RELEASE_ID for chunk in chunks) == 1
-    for chunk in chunks:
-        if chunk["state"] == "vcf_upgrade" and chunk["__id__"] != RELEASE_ID:
-            assert RELEASE_ID in ancestors(engine, chunk["__id__"])
-    assert RELEASE_ID in ancestors(engine, f"vcf-upgrade-{slug}-gate")
+    engine, high, _ = formula(f"vcf-upgrade.{slug}", [component(ctype)])
+    called, result = execute(engine, high)
+
+    assert called[0] == RELEASE_ID
+    assert called.count(RELEASE_ID) == 1
+    terminal = (
+        "vcf-upgrade-host-domain-1-upgrade" if ctype == "HOST" else f"vcf-upgrade-{slug}-report"
+    )
+    assert called[-1] == terminal
+    assert result[terminal]["result"] is True
 
 
 def test_explicit_host_clusters_share_one_preparation_before_images(formula):
@@ -218,78 +221,70 @@ def test_host_cluster_names_with_yaml_punctuation_preserve_selectors_and_order(f
     assert first_report in ancestors(engine, images[1]["__id__"])
 
 
-@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items())[1:])
+@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
 @pytest.mark.parametrize("configured", [False, True])
 def test_unconfigured_or_disabled_standalone_components_do_not_prepare(
     formula, ctype, slug, configured
 ):
     sequence = [component(ctype, enabled=False)] if configured else []
-    engine, _, chunks = formula(f"vcf-upgrade.{slug}", sequence)
-    assert all(chunk["__id__"] != RELEASE_ID for chunk in chunks)
-    assert all(chunk["state"] != "vcf_upgrade" for chunk in chunks)
-    assert not ancestors(engine, f"vcf-upgrade-{slug}-gate")
+    engine, high, _ = formula(f"vcf-upgrade.{slug}", sequence)
+    called, result = execute(engine, high)
 
-
-def test_standalone_sddc_manager_remains_independent(formula):
-    engine, _, chunks = formula("vcf-upgrade.sddc-manager", [component("SDDC_MANAGER")])
-    assert all(chunk["__id__"] != RELEASE_ID for chunk in chunks)
-    assert not ancestors(engine, "vcf-upgrade-sddc-manager-gate")
+    assert called == []
+    assert result[f"vcf-upgrade-{slug}"]["result"] is True
 
 
 @pytest.mark.parametrize(
     "sequence",
     [
         [component(ctype) for ctype in COMPONENTS],
-        [component("NSX_T_MANAGER"), component("VCENTER")],
-        [component("SDDC_MANAGER")],
         [component("SDDC_MANAGER", enabled=False), component("VCENTER")],
     ],
 )
-def test_full_workflow_prepares_once_after_sddc_manager_and_before_dependents(formula, sequence):
-    engine, _, chunks = formula("vcf-upgrade.vcf-upgrade", sequence)
-    assert sum(chunk["__id__"] == RELEASE_ID for chunk in chunks) == 1
-    sddc_states = {
-        chunk["__id__"] for chunk in chunks if chunk["__sls__"] == "vcf-upgrade.sddc-manager"
-    }
-    assert sddc_states <= ancestors(engine, RELEASE_ID)
-    for chunk in chunks:
-        if (
-            chunk["state"] == "vcf_upgrade"
-            and chunk["__id__"] != RELEASE_ID
-            and chunk["__sls__"] != "vcf-upgrade.sddc-manager"
-        ):
-            assert RELEASE_ID in ancestors(engine, chunk["__id__"])
-    order = list(COMPONENTS.values())
-    for slug in order[1:]:
-        assert RELEASE_ID in ancestors(engine, f"vcf-upgrade-{slug}-gate")
-    for previous, current in pairwise(order):
-        previous_states = {
-            chunk["__id__"] for chunk in chunks if chunk["__sls__"] == f"vcf-upgrade.{previous}"
-        }
-        assert previous_states <= ancestors(engine, f"vcf-upgrade-{current}-gate")
+def test_full_workflow_prepares_once_before_all_components(formula, sequence):
+    engine, high, _ = formula("vcf-upgrade.vcf-upgrade", sequence)
+    called, result = execute(engine, high)
+
+    expected = [RELEASE_ID]
+    selected = {entry["type"] for entry in sequence if entry.get("enabled", True)}
+    for ctype, slug in COMPONENTS.items():
+        if ctype not in selected:
+            continue
+        if ctype == "HOST":
+            expected.append("vcf-upgrade-host-domain-1-upgrade")
+        else:
+            expected.extend(
+                f"vcf-upgrade-{slug}-{step}"
+                for step in ("validate", "precheck", "upgrade", "report")
+            )
+    assert called == expected
+    assert all(result[state_id]["result"] is True for state_id in expected)
 
 
-@pytest.mark.parametrize("full", [False, True])
-def test_preparation_failure_blocks_all_dependent_operations(formula, full):
-    sequence = [component(ctype) for ctype in COMPONENTS] if full else [component("VCENTER")]
-    engine, high, _ = formula(
-        "vcf-upgrade.vcf-upgrade" if full else "vcf-upgrade.vcenter", sequence
-    )
+def test_full_workflow_without_enabled_components_does_not_prepare_release(formula):
+    engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component("SDDC_MANAGER", enabled=False)])
+    called, result = execute(engine, high)
+
+    assert called == []
+    assert result["vcf-upgrade-sddc-manager"]["result"] is True
+
+
+@pytest.mark.parametrize("slug", ["sddc-manager", "vcenter", "vcf-upgrade"])
+def test_preparation_failure_blocks_all_dependent_operations(formula, slug):
+    engine, high, _ = formula(f"vcf-upgrade.{slug}", [component(ctype) for ctype in COMPONENTS])
     called, result = execute(engine, high, fail=RELEASE_ID)
-    assert RELEASE_ID in called
-    assert all(
-        name == RELEASE_ID or name.startswith("vcf-upgrade-sddc-manager-") for name in called
-    )
-    assert result["vcf-upgrade-vcenter-precheck"]["result"] is False
-    assert result["vcf-upgrade-vcenter-upgrade"]["result"] is False
+    assert called == [RELEASE_ID]
+    first_component = "sddc-manager" if slug == "vcf-upgrade" else slug
+    assert result[f"vcf-upgrade-{first_component}-validate"]["result"] is False
+    assert result[f"vcf-upgrade-{first_component}-upgrade"]["result"] is False
 
 
-def test_sddc_manager_failure_blocks_preparation_and_components(formula):
+def test_sddc_manager_failure_blocks_later_components(formula):
     engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component(ctype) for ctype in COMPONENTS])
     called, result = execute(engine, high, fail="vcf-upgrade-sddc-manager-upgrade")
-    assert RELEASE_ID not in called
-    assert result[RELEASE_ID]["result"] is False
-    assert all(name.startswith("vcf-upgrade-sddc-manager-") for name in called)
+    assert called[0] == RELEASE_ID
+    assert result[RELEASE_ID]["result"] is True
+    assert all(name.startswith("vcf-upgrade-sddc-manager-") for name in called[1:])
 
 
 def test_unchanged_preparation_allows_component_execution(formula):
