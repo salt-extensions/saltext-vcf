@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -51,6 +52,61 @@ HEALTH_RETRY_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 60
 
 HOST_SELECTORS = (("cluster_id", "cluster_name"), ("personality_id", "personality_name"))
+
+
+@dataclass(frozen=True)
+class _SubmissionMode:
+    """Keep the provider argument and the effective workflow mode separate."""
+
+    draft_mode: bool | None
+    uses_draft: bool
+
+
+@dataclass(frozen=True)
+class _FixedSubmission:
+    uses_draft: bool
+
+    def validate(self, draft_mode):
+        if draft_mode is not None and draft_mode != self.uses_draft:
+            raise CommandExecutionError(
+                "SDDC_MANAGER requires direct mode; NSX, HCX and HOST require drafts"
+            )
+
+    def resolve(self, _provider, draft_mode):
+        return _SubmissionMode(draft_mode, self.uses_draft)
+
+    def check_recovered(self, _submission, _upgrade_id, _status, _stage):
+        """Use the shared recovery checks."""
+
+
+class _VCenterSubmission:
+    def validate(self, _draft_mode):
+        """Accept either an explicit draft or direct request."""
+
+    def resolve(self, provider, draft_mode):
+        if draft_mode is None:
+            draft_mode = provider.api.vcenter_draft_mode
+        return _SubmissionMode(draft_mode, draft_mode is not False)
+
+    def check_recovered(self, submission, upgrade_id, status, stage):
+        if submission.uses_draft:
+            return
+        if status == "DRAFT":
+            raise CommandExecutionError(
+                f"VCENTER upgrade {upgrade_id} is a draft; draft_mode=False conflicts with "
+                "the existing upgrade"
+            )
+        if status == "PENDING" and stage == "precheck":
+            raise CommandExecutionError(
+                f"VCENTER upgrade {upgrade_id} is pending; cannot confirm its precheck state"
+            )
+
+
+_DRAFT_SUBMISSION = _FixedSubmission(uses_draft=True)
+_COMPONENT_SUBMISSION = {
+    "SDDC_MANAGER": _FixedSubmission(uses_draft=False),
+    "VCENTER": _VCenterSubmission(),
+}
 
 
 def layer_options(base, override):
@@ -244,29 +300,33 @@ class VcfUpgradeOrchestrator:
             )
         return ids.pop()
 
-    def _refresh_draft_mode(self, spec, plan):
-        """Read the default again: an earlier SDDC Manager upgrade can change the version."""
-        draft = self.provider.api.vcenter_draft_mode
-        if draft == spec["draft_mode"]:
-            return
-        if draft is False and not spec["requires_timing"]:
-            raise CommandExecutionError(
-                f"{spec['name']}: direct submission requires schedule_for_later"
-            )
-        spec["draft_mode"] = draft
-        spec["payload"] = self.provider.build_upgrade_payload(
+    def _build_payload(self, spec, plan):
+        return self.provider.build_upgrade_payload(
             plan["domainId"],
             plan["bundleId"],
             plan["targetVersion"],
             spec["type"],
-            draft_mode=draft,
+            draft_mode=spec["submission"].draft_mode,
             schedule_for_later=spec.get("schedule_for_later"),
             scheduled_timestamp=spec.get("scheduled_timestamp"),
             **spec["options"],
         )
 
+    def _refresh_submission(self, spec, plan):
+        """Resolve the mode again after a possible SDDC Manager upgrade."""
+        submission = spec["submission_policy"].resolve(self.provider, spec.get("draft_mode"))
+        if submission == spec["submission"]:
+            return
+        if not submission.uses_draft and not spec["requires_timing"]:
+            raise CommandExecutionError(
+                f"{spec['name']}: direct submission requires schedule_for_later"
+            )
+        spec["submission"] = submission
+        spec["payload"] = self._build_payload(spec, plan)
+
     def _component(self, spec, plan, remote, life, stage, create_only):
         ctype, options = spec["type"], spec.get("options") or {}
+        submission = spec["submission"]
         result = {
             "component": spec["name"],
             "targetVersion": plan["targetVersion"],
@@ -275,16 +335,7 @@ class VcfUpgradeOrchestrator:
         status = remote.get("status") if remote else None
         uid = remote["id"] if remote else None
         if remote:
-            if ctype == "VCENTER" and spec.get("draft_mode") is False:
-                if status == "DRAFT":
-                    raise CommandExecutionError(
-                        f"VCENTER upgrade {uid} is a draft; draft_mode=False conflicts with "
-                        "the existing upgrade"
-                    )
-                if status == "PENDING" and stage == "precheck":
-                    raise CommandExecutionError(
-                        f"VCENTER upgrade {uid} is pending; cannot confirm its precheck state"
-                    )
+            spec["submission_policy"].check_recovered(submission, uid, status, stage)
             self.provider.validate_recovered_options(remote, spec["payload"])
             result["upgradeId"] = uid
             if status in SUCCESS_UPGRADE:
@@ -325,7 +376,7 @@ class VcfUpgradeOrchestrator:
         if stage == "execute":
             if status in ACTIVE_UPGRADE:
                 return dict(result, status=status)
-            if status != "DRAFT" or ctype == "SDDC_MANAGER":
+            if status != "DRAFT" or not submission.uses_draft:
                 raise CommandExecutionError(
                     f"{ctype} upgrade cannot execute as a draft from {status or 'UNKNOWN'}"
                 )
@@ -349,7 +400,7 @@ class VcfUpgradeOrchestrator:
                 bundle=spec["bundle"],
             )
             result["changed"] = downloaded["changed"]
-            if ctype == "SDDC_MANAGER" or (ctype == "VCENTER" and spec.get("draft_mode") is False):
+            if not submission.uses_draft:
                 result["changed"] |= self._precheck(None, plan, ctype, life)
                 if stage == "precheck":
                     return dict(result, status="PRECHECK_COMPLETED")
@@ -365,7 +416,7 @@ class VcfUpgradeOrchestrator:
                     bundle_id=plan["bundleId"],
                     target_version=plan["targetVersion"],
                     component_type=ctype,
-                    draft_mode=spec.get("draft_mode"),
+                    draft_mode=submission.draft_mode,
                     schedule_for_later=spec.get("schedule_for_later"),
                     scheduled_timestamp=spec.get("scheduled_timestamp"),
                     **options,
@@ -386,11 +437,7 @@ class VcfUpgradeOrchestrator:
             status = "PENDING" if created["draftModeUsed"] else "IN_PROGRESS"
         if create_only:
             return result
-        if (
-            status in DRAFT_UPGRADE_STATUSES
-            and ctype != "SDDC_MANAGER"
-            and spec.get("draft_mode") is not False
-        ):
+        if submission.uses_draft and status in DRAFT_UPGRADE_STATUSES:
             self.provider.wait_draft(
                 uid, life["precheck_timeout_seconds"], life["poll_interval_seconds"]
             )
@@ -455,14 +502,9 @@ class VcfUpgradeOrchestrator:
             draft = spec.get("draft_mode")
             if draft is not None:
                 spec["draft_mode"] = draft = boolean(draft)
-            if (
-                draft is not None
-                and spec["type"] != "VCENTER"
-                and draft != (spec["type"] != "SDDC_MANAGER")
-            ):
-                raise CommandExecutionError(
-                    "SDDC_MANAGER requires direct mode; NSX, HCX and HOST require drafts"
-                )
+            policy = _COMPONENT_SUBMISSION.get(spec["type"], _DRAFT_SUBMISSION)
+            policy.validate(draft)
+            spec["submission_policy"] = policy
             options = dict(spec.get("options") or {})
             spec["options"] = options
             reserved = {
@@ -590,14 +632,11 @@ class VcfUpgradeOrchestrator:
         if stage == "execute" and len(expanded) != 1:
             raise CommandExecutionError("Executing a draft requires one component")
         for spec in expanded:
-            spec["default_draft_mode"] = (
-                spec["type"] == "VCENTER" and spec.get("draft_mode") is None
-            )
-            if spec["default_draft_mode"]:
-                spec["draft_mode"] = self.provider.api.vcenter_draft_mode
-            direct = spec["type"] == "SDDC_MANAGER" or spec.get("draft_mode") is False
+            submission = spec["submission_policy"].resolve(self.provider, spec.get("draft_mode"))
+            spec["submission"] = submission
             spec["requires_timing"] = spec.get("require_execution_approval") or (
-                stage in {"all", "upgrade", "execute"} and (not create_only or direct)
+                stage in {"all", "upgrade", "execute"}
+                and (not create_only or not submission.uses_draft)
             )
             spec["schedule_for_later"] = validate_schedule(
                 spec.get("schedule_for_later"),
@@ -732,16 +771,7 @@ class VcfUpgradeOrchestrator:
                     )
                 options["personality_id"] = personality or "pending-image-import"
             spec["options"] = options
-            spec["payload"] = self.provider.build_upgrade_payload(
-                domain,
-                bundle["id"],
-                plan["targetVersion"],
-                ctype,
-                draft_mode=spec.get("draft_mode"),
-                schedule_for_later=spec.get("schedule_for_later"),
-                scheduled_timestamp=spec.get("scheduled_timestamp"),
-                **options,
-            )
+            spec["payload"] = self._build_payload(spec, plan)
             pending.append((spec, plan, remote, None))
         for index, (spec, plan, remote, action) in enumerate(pending):
             if (index or action) and not validating:
@@ -779,8 +809,7 @@ class VcfUpgradeOrchestrator:
                     }
                 )
             else:
-                if spec["default_draft_mode"]:
-                    self._refresh_draft_mode(spec, plan)
+                self._refresh_submission(spec, plan)
                 result = self._component(spec, plan, remote, life, stage, create_only)
                 results.append({**plan, **result})
         comment = f"VCF upgrade stage {stage}"

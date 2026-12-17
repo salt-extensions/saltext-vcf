@@ -641,6 +641,13 @@ def test_scheduled_creation(provider):
     assert spec["scheduledTimestamp"] == "2030-01-01T00:00:00Z"
 
 
+def test_execute_draft_defaults_to_immediate_execution(provider):
+    provider.client.get.return_value = {"status": "DRAFT"}
+
+    assert provider.execute_upgrade("upgrade-1")["changed"] is True
+    provider.client.patch.assert_called_once_with("/v1/upgrades/upgrade-1", {"upgradeNow": True})
+
+
 def test_execute_is_idempotent_and_rejects_failure(provider):
     provider.client.get.return_value = {"status": "IN_PROGRESS"}
     assert provider.execute_upgrade("upgrade-1", False)["changed"] is False
@@ -1887,7 +1894,8 @@ def test_vcenter_90_defaults_to_direct_submission(workflow, draft_mode, flow):
     assert _vcenter_flow(orch, provider, draft_mode) == flow
 
 
-def test_vcenter_default_follows_manager_upgraded_earlier_in_sequence(workflow):
+@pytest.mark.parametrize("draft_mode", [None, False, True])
+def test_vcenter_only_refreshes_the_default_after_manager_upgrade(workflow, draft_mode):
     orch, provider = workflow
     version = [(9, 0)]
     provider.manager_version.side_effect = lambda: version[0]
@@ -1898,9 +1906,12 @@ def test_vcenter_default_follows_manager_upgraded_earlier_in_sequence(workflow):
         return {"upgradeId": "upgrade-1", "draftModeUsed": kwargs["draft_mode"] is not False}
 
     provider.create_upgrade.side_effect = create
-    _run_sequence(orch, ["SDDC_MANAGER", "VCENTER"])
-    assert provider.create_upgrade.call_args.kwargs["draft_mode"] is None
-    provider.execute_upgrade.assert_called_once()
+    _run_sequence(orch, ["SDDC_MANAGER", {"type": "VCENTER", "draft_mode": draft_mode}])
+    assert provider.create_upgrade.call_args.kwargs["draft_mode"] is draft_mode
+    if draft_mode is False:
+        provider.execute_upgrade.assert_not_called()
+    else:
+        provider.execute_upgrade.assert_called_once()
 
 
 def test_vcenter_default_change_to_direct_requires_timing(workflow):
@@ -1938,6 +1949,19 @@ def test_vcenter_direct_mode_rejects_recovered_upgrade(workflow, status, stage, 
     with pytest.raises(ERROR, match=match):
         _run_sequence(orch, [{"type": "VCENTER", "draft_mode": False}], stage=stage)
     provider.start_precheck.assert_not_called()
+    provider.execute_upgrade.assert_not_called()
+
+
+def test_vcenter_direct_upgrade_monitors_an_existing_pending_submission(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {"id": "upgrade-1", "status": "PENDING"}
+
+    result = _run_sequence(orch, [{"type": "VCENTER", "draft_mode": False}], stage="upgrade")
+
+    assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    provider.wait_upgrade.assert_called_once()
+    provider.start_precheck.assert_not_called()
+    provider.create_upgrade.assert_not_called()
     provider.execute_upgrade.assert_not_called()
 
 
@@ -3324,7 +3348,9 @@ def _host_draft():
     }
 
 
-def test_recovered_host_draft_matches_supported_defaults(provider):
+@pytest.mark.parametrize("version", [(9, 0), (9, 1)])
+def test_recovered_host_draft_matches_supported_defaults(provider, version):
+    provider.manager_version.return_value = version
     requested = _host_payload(provider)
     options = requested["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
     assert options["enforceHclValidation"] is False
@@ -3348,9 +3374,39 @@ def test_recovered_host_draft_must_show_requested_hcl_and_quick_patch(provider):
     provider.validate_recovered_options(draft, requested)
 
 
-def test_unsupported_silence_option_is_rejected(provider):
-    with pytest.raises(ERROR, match="unsupported"):
-        _host_payload(provider, esx_silence_vsan_hcl_during_upgrade=True)
+def test_90_keeps_host_hcl_enforcement_configurable(provider):
+    provider.manager_version.return_value = (9, 0)
+    requested = _host_payload(provider, esx_enforce_hcl_validation=True)
+
+    options = requested["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
+    assert options["enforceHclValidation"] is True
+    assert "silenceVsanHclDuringUpgrade" not in options
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_90_rejects_explicit_vsan_hcl_alarm_silencing(provider, silence):
+    provider.manager_version.return_value = (9, 0)
+    with pytest.raises(ERROR, match="unsupported by SDDC Manager 9.0"):
+        _host_payload(provider, esx_silence_vsan_hcl_during_upgrade=silence)
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_91_host_payload_and_recovery_respect_explicit_vsan_alarm_silencing(provider, silence):
+    provider.manager_version.return_value = (9, 1)
+    requested = _host_payload(provider, esx_silence_vsan_hcl_during_upgrade=silence)
+    options = requested["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
+    assert options["silenceVsanHclDuringUpgrade"] is silence
+    assert options["enforceHclValidation"] is False
+
+    draft = _host_draft()
+    draft_options = draft["resourceUpgradeSpecs"][0]["esxUpgradeOptionsSpec"]
+    with pytest.raises(ERROR, match="silenceVsanHclDuringUpgrade"):
+        provider.validate_recovered_options(draft, requested)
+    draft_options["silenceVsanHclDuringUpgrade"] = not silence
+    with pytest.raises(ERROR, match="silenceVsanHclDuringUpgrade"):
+        provider.validate_recovered_options(draft, requested)
+    draft_options["silenceVsanHclDuringUpgrade"] = silence
+    provider.validate_recovered_options(draft, requested)
 
 
 def test_recovered_vcenter_draft_requires_requested_network(provider):
