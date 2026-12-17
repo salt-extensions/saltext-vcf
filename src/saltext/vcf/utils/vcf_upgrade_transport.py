@@ -14,6 +14,11 @@ except ImportError:
         """Execution failure when running outside Salt."""
 
 
+SUCCESS_TASK = {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}
+FAIL_TASK = {"FAILED", "CANCELLED", "COMPLETED_WITH_FAILURE", "ERROR", "COMPLETED_WITH_WARNING"}
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+
+
 class SddcConnectionError(CommandExecutionError):
     """A request failed before a usable HTTP response was received."""
 
@@ -226,15 +231,9 @@ class SddcManagerClient:
         while time.monotonic() < deadline:
             last = self.get_task(task_id)
             status = str(last.get("status", "UNKNOWN")).upper()
-            if status in {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}:
+            if status in SUCCESS_TASK:
                 return last
-            if status in {
-                "FAILED",
-                "CANCELLED",
-                "COMPLETED_WITH_FAILURE",
-                "ERROR",
-                "COMPLETED_WITH_WARNING",
-            }:
+            if status in FAIL_TASK:
                 raise CommandExecutionError(f"SDDC task {task_id} ended with {status}")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for SDDC task {task_id}")

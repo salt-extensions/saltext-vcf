@@ -81,7 +81,20 @@ def test_version_classes_implement_the_interface():
         cls()
 
 
-NSX_OPTIONS_91 = {
+UPGRADE_OPTIONS_90 = {
+    "NSX_T_MANAGER": {
+        "isEdgeOnlyUpgrade": False,
+        "isHostClustersUpgradeParallel": False,
+        "isEdgeClustersUpgradeParallel": False,
+    },
+    "NSX_EDGE": {
+        "isEdgeOnlyUpgrade": True,
+        "isHostClustersUpgradeParallel": False,
+        "isEdgeClustersUpgradeParallel": False,
+    },
+}
+
+UPGRADE_OPTIONS_91 = {
     "NSX_T_MANAGER": {
         "isMpUpgrade": True,
         "isDatapathApplianceUpgrade": False,
@@ -99,26 +112,21 @@ NSX_OPTIONS_91 = {
 }
 
 
-NSX_OPTIONS_90_MANAGER = {
-    "isEdgeOnlyUpgrade": False,
-    "isHostClustersUpgradeParallel": False,
-    "isEdgeClustersUpgradeParallel": False,
-}
 DATAPATH = {"nsx_datapath_appliance_upgrade": True}
 
 
 @pytest.mark.parametrize(
     "version, component, options, expected",
     [
-        ((9, 1), "NSX_T_MANAGER", {}, {"nsxtUpgradeOptions": NSX_OPTIONS_91["NSX_T_MANAGER"]}),
-        ((9, 1), "NSX_EDGE", {}, {"nsxtUpgradeOptions": NSX_OPTIONS_91["NSX_EDGE"]}),
+        ((9, 1), "NSX_T_MANAGER", {}, {"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_T_MANAGER"]}),
+        ((9, 1), "NSX_EDGE", {}, {"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_EDGE"]}),
         (
             (9, 1),
             "NSX_T_MANAGER",
             DATAPATH,
             {
                 "nsxtUpgradeOptions": dict(
-                    NSX_OPTIONS_91["NSX_T_MANAGER"], isDatapathApplianceUpgrade=True
+                    UPGRADE_OPTIONS_91["NSX_T_MANAGER"], isDatapathApplianceUpgrade=True
                 )
             },
         ),
@@ -126,16 +134,24 @@ DATAPATH = {"nsx_datapath_appliance_upgrade": True}
             (9, 0),
             "NSX_T_MANAGER",
             {},
-            {"nsxtUpgradeOptions": NSX_OPTIONS_90_MANAGER, "nsxtEdgeClusterUpgradeSpecs": []},
+            {
+                "nsxtUpgradeOptions": UPGRADE_OPTIONS_90["NSX_T_MANAGER"],
+                "nsxtEdgeClusterUpgradeSpecs": [],
+            },
         ),
         (
             (9, 0),
             "NSX_EDGE",
             {},
-            {"nsxtUpgradeOptions": dict(NSX_OPTIONS_90_MANAGER, isEdgeOnlyUpgrade=True)},
+            {"nsxtUpgradeOptions": UPGRADE_OPTIONS_90["NSX_EDGE"]},
         ),
         # 9.0 has no datapath flag. Without edge cluster specs, the edges are upgraded too.
-        ((9, 0), "NSX_T_MANAGER", DATAPATH, {"nsxtUpgradeOptions": NSX_OPTIONS_90_MANAGER}),
+        (
+            (9, 0),
+            "NSX_T_MANAGER",
+            DATAPATH,
+            {"nsxtUpgradeOptions": UPGRADE_OPTIONS_90["NSX_T_MANAGER"]},
+        ),
     ],
 )
 def test_nsx_payload_for_each_version(provider, version, component, options, expected):
@@ -167,7 +183,7 @@ def test_only_90_rejects_nsx_manager_phases_for_the_edge_component(
         )
 
 
-def _nsx_detail(status="COMPLETED_WITH_SUCCESS", edge_only=False, uid="upgrade-1"):
+def _nsx_detail(status="COMPLETED_WITH_SUCCESS", component="NSX_T_MANAGER", uid="upgrade-1"):
     return {
         "id": uid,
         "bundleId": "bundle-1",
@@ -178,11 +194,7 @@ def _nsx_detail(status="COMPLETED_WITH_SUCCESS", edge_only=False, uid="upgrade-1
             "nsxtId": "nsx.test",
             "nsxtEdgeClusterUpgradeSpecs": [],
             "nsxtHostClusterUpgradeSpecs": [],
-            "nsxtUpgradeOptions": {
-                "isEdgeOnlyUpgrade": edge_only,
-                "isHostClustersUpgradeParallel": False,
-                "isEdgeClustersUpgradeParallel": False,
-            },
+            "nsxtUpgradeOptions": dict(UPGRADE_OPTIONS_90[component]),
         },
     }
 
@@ -215,7 +227,7 @@ def test_recovered_90_nsx_upgrade_must_match_requested_nsx(provider):
 
 def test_90_recovers_edge_draft_without_reusing_manager_upgrade(provider):
     manager = _nsx_detail(uid="manager-upgrade")
-    edge = _nsx_detail("DRAFT", edge_only=True, uid="edge-upgrade")
+    edge = _nsx_detail("DRAFT", component="NSX_EDGE", uid="edge-upgrade")
     provider.manager_version = Mock(return_value=(9, 0))
     provider.client.elements.side_effect = [[manager, edge], []]
     provider.client.get.side_effect = [manager, edge]
@@ -231,12 +243,12 @@ def test_90_nsx_recovery_requires_requested_parallel_options():
 
 @pytest.mark.parametrize("component", ["NSX_T_MANAGER", "NSX_EDGE"])
 def test_90_nsx_recovery_rejects_91_options(component):
-    nsx = {"nsxtUpgradeOptions": NSX_OPTIONS_91[component]}
+    nsx = {"nsxtUpgradeOptions": UPGRADE_OPTIONS_91[component]}
     with pytest.raises(ERROR, match="Cannot confirm NSX phase"):
         versions.UpgradeApi90().nsx_phase_matches("u", nsx, component, {})
 
 
-EDGE_90 = _nsx_detail(edge_only=True)["nsxtUpgradeUserInputSpec"]
+EDGE_90 = _nsx_detail(component="NSX_EDGE")["nsxtUpgradeUserInputSpec"]
 SELECTED_EDGE_90 = dict(EDGE_90, nsxtEdgeClusterUpgradeSpecs=[{"edgeClusterId": "edge-1"}])
 
 
@@ -245,8 +257,8 @@ SELECTED_EDGE_90 = dict(EDGE_90, nsxtEdgeClusterUpgradeSpecs=[{"edgeClusterId": 
     [
         (EDGE_90, {versions.UpgradeApi90}),
         (SELECTED_EDGE_90, set()),
-        ({"nsxtUpgradeOptions": NSX_OPTIONS_91["NSX_EDGE"]}, {versions.UpgradeApi91}),
-        ({"nsxtUpgradeOptions": NSX_OPTIONS_91["NSX_T_MANAGER"]}, set()),
+        ({"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_EDGE"]}, {versions.UpgradeApi91}),
+        ({"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_T_MANAGER"]}, set()),
     ],
 )
 @pytest.mark.parametrize("cls", [versions.UpgradeApi90, versions.UpgradeApi91])
