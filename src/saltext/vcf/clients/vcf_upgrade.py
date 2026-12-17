@@ -882,11 +882,6 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("At least one NSX upgrade phase must be enabled")
         spec = {"resourceId": cluster_id if component_type == "HOST" else domain_id}
         if component_type == "HOST":
-            if esx_silence_vsan_hcl_during_upgrade is not None:
-                raise CommandExecutionError(
-                    "esx_silence_vsan_hcl_during_upgrade is unsupported by the VCF API; "
-                    "use esx_enforce_hcl_validation to configure HCL validation"
-                )
             spec.update(
                 {
                     "type": "CLUSTER",
@@ -905,6 +900,10 @@ class VcfUpgradeProvider:
                     },
                 }
             )
+            if esx_silence_vsan_hcl_during_upgrade is not None:
+                spec["esxUpgradeOptionsSpec"].update(
+                    self.api.host_vsan_hcl_options(esx_silence_vsan_hcl_during_upgrade)
+                )
             if esx_quick_patch_mode is not None:
                 spec["esxUpgradeOptionsSpec"]["quickPatchOptions"] = {
                     "quickPatchMode": esx_quick_patch_mode
@@ -1011,7 +1010,7 @@ class VcfUpgradeProvider:
             "response": resp,
         }
 
-    def execute_upgrade(self, upgrade_id, schedule_for_later=None, scheduled_timestamp=None):
+    def execute_upgrade(self, upgrade_id, schedule_for_later=False, scheduled_timestamp=None):
         _id(upgrade_id, "upgrade_id")
         schedule_for_later = validate_schedule(
             schedule_for_later, scheduled_timestamp, required=True

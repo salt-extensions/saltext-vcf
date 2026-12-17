@@ -19,6 +19,10 @@ class UpgradeApi(ABC):
         """Return the default vCenter draft_mode. None selects a draft."""
 
     @abstractmethod
+    def host_vsan_hcl_options(self, silence):
+        """Encode an explicitly requested vSAN HCL alarm setting for HOST upgrades."""
+
+    @abstractmethod
     def nsx_upgrade_spec(
         self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
     ):
@@ -43,6 +47,11 @@ class UpgradeApi90(UpgradeApi):
 
     # SDDC Manager 9.0 rejects vCenter drafts.
     vcenter_draft_mode = False
+
+    def host_vsan_hcl_options(self, silence):
+        raise CommandExecutionError(
+            "esx_silence_vsan_hcl_during_upgrade is unsupported by SDDC Manager 9.0"
+        )
 
     def nsx_upgrade_spec(
         self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
@@ -97,6 +106,9 @@ class UpgradeApi91(UpgradeApi):
     """SDDC Manager 9.1."""
 
     vcenter_draft_mode = None
+
+    def host_vsan_hcl_options(self, silence):
+        return {"silenceVsanHclDuringUpgrade": boolean(silence)}
 
     def nsx_upgrade_spec(
         self, fqdn, *, edge, mp, datapath, edge_only, host_parallel, edge_parallel
