@@ -9,6 +9,7 @@ from datetime import timezone
 from urllib.parse import urlsplit
 
 from saltext.vcf.clients import vcf_upgrade_api
+from saltext.vcf.utils.vcf_upgrade_transport import TRANSIENT_HTTP
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcHttpError
@@ -17,6 +18,9 @@ from saltext.vcf.utils.vcf_upgrade_transport import boolean
 from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 
 DEPOT_SYNC_PATH = "/v1/system/settings/depot/depot-sync-info"
+ACTIVE_DEPOT_SYNC = {"SYNC_IN_PROGRESS", "RUNNING", "PENDING", "STARTED", "SYNCING"}
+UNSUPPORTED_CATALOG_HTTP = {404, 501}
+TRANSIENT_RELEASE_SAVE_HTTP = {408, 500, 502, 503, 504}
 
 SUCCESS_UPGRADE = {"COMPLETED_WITH_SUCCESS", "SUCCESSFUL", "SUCCESS", "NOT_NEEDED"}
 ACTIVE_UPGRADE = {"INPROGRESS", "IN_PROGRESS", "SCHEDULED", "QUEUED", "CANCELLING"}
@@ -32,6 +36,13 @@ FAIL_UPGRADE = {
     "COMPLETED_WITH_INVALID_DATA",
 }
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
+ACTIVE_BUNDLE_DOWNLOAD = {"IN_PROGRESS", "SCHEDULED"}
+DRAFT_CREATION_IN_PROGRESS = {"PENDING", "IN_PROGRESS", "INPROGRESS", "QUEUED"}
+TERMINAL_RESOURCE_TASK = SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED"}
+ACTIVE_PERSONALITY_UPLOAD = {"IN_PROGRESS", "PENDING", "QUEUED"}
+SUCCESS_PRECHECK = SUCCESS_UPGRADE | {"COMPLETED"}
+FAIL_PRECHECK = FAIL_UPGRADE | {"TIMED_OUT"}
+HEALTHY_NSX_CLUSTER = {"ACTIVE", "STABLE"}
 REPLACEABLE_UPGRADE_FAILURES = {
     "FAILED",
     "COMPLETED_WITH_FAILURE",
@@ -262,7 +273,7 @@ class VcfUpgradeProvider:
                 {"imageType": image_type, "lifecycleManagedBy": "SDDC_MANAGER_VCF"},
             )
         except SddcHttpError as exc:
-            if exc.status_code not in {404, 501}:
+            if exc.status_code not in UNSUPPORTED_CATALOG_HTTP:
                 raise
             return {}
 
@@ -329,12 +340,7 @@ class VcfUpgradeProvider:
     @staticmethod
     def _sync_running(info):
         status = str((info or {}).get("syncStatus", "")).upper()
-        return "PROGRESS" in status or status in {
-            "RUNNING",
-            "PENDING",
-            "STARTED",
-            "SYNCING",
-        }
+        return status in ACTIVE_DEPOT_SYNC
 
     def sync_depot(self, timeout=3600, interval=30):
         """Refresh the online depot, then wait until the sync ends.
@@ -428,7 +434,7 @@ class VcfUpgradeProvider:
             raise CommandExecutionError(
                 f"No {component_type} bundle found for target {target_version}"
             )
-        if b.get("downloadStatus") in {"IN_PROGRESS", "SCHEDULED"}:
+        if b.get("downloadStatus") in ACTIVE_BUNDLE_DOWNLOAD:
             return {
                 "changed": False,
                 "bundleId": b["id"],
@@ -457,7 +463,7 @@ class VcfUpgradeProvider:
             self.log.info("VCF bundle %s downloadStatus=%s", bundle_id, st)
             if st == "SUCCESSFUL":
                 return {"bundleId": bundle_id, "downloadStatus": st, "changed": True}
-            if st in {"FAILED", "CANCELLED"}:
+            if st in BUNDLE_TERMINAL:
                 raise CommandExecutionError(f"Bundle {bundle_id} download ended with {st}")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for bundle {bundle_id}")
@@ -592,7 +598,7 @@ class VcfUpgradeProvider:
         try:
             self.client.patch(path, body, expected=(200,))
         except (SddcConnectionError, SddcHttpError) as exc:
-            if isinstance(exc, SddcHttpError) and exc.status_code not in {408, 500, 502, 503, 504}:
+            if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_RELEASE_SAVE_HTTP:
                 raise
             if self.domain_release(domain_id).get("targetVersion") != target_release:
                 raise CommandExecutionError(
@@ -1033,7 +1039,7 @@ class VcfUpgradeProvider:
             status = str(self.upgrade_status(upgrade_id).get("status", "")).upper()
             if status == "DRAFT":
                 return
-            if status not in {"PENDING", "IN_PROGRESS", "INPROGRESS", "QUEUED"}:
+            if status not in DRAFT_CREATION_IN_PROGRESS:
                 raise CommandExecutionError(f"Expected DRAFT upgrade; found {status or 'UNKNOWN'}")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError("Timed out waiting for draft creation")
@@ -1072,7 +1078,7 @@ class VcfUpgradeProvider:
             "/v1/tasks", {"resourceId": _id(resource_id, "resource_id")}
         ):
             status = str(task.get("status") or "").upper().replace(" ", "_")
-            if status not in SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED"}:
+            if status not in TERMINAL_RESOURCE_TASK:
                 raise CommandExecutionError(
                     f"Resource {resource_id} has unresolved task {task.get('id')}: {status}"
                 )
@@ -1295,7 +1301,7 @@ class VcfUpgradeProvider:
             name = str(task.get("name") or "").split()
             if name and name[-1] == image_name:
                 matches.append(task)
-            elif task.get("status") in {"IN_PROGRESS", "PENDING", "QUEUED"} and (
+            elif task.get("status") in ACTIVE_PERSONALITY_UPLOAD and (
                 not name or name[-1] == task.get("id")
             ):
                 raise CommandExecutionError(
@@ -1545,7 +1551,7 @@ class VcfUpgradeProvider:
         issues = []
         if vr is not None:
             self._flatten_issues(vr, issues)
-        failed = status in FAIL_UPGRADE | {"TIMED_OUT"}
+        failed = status in FAIL_PRECHECK
         failed = failed or any(i.get("severity") == "ERROR" for i in issues)
         failed = failed or any(
             (x.get("criticalGapsCount") or 0) > 0 or (x.get("errorValidationsCount") or 0) > 0
@@ -1553,7 +1559,7 @@ class VcfUpgradeProvider:
         )
         # A running response may already contain partial results. A terminal success
         # without a validation artifact is not evidence that the checks passed.
-        success = status in SUCCESS_UPGRADE | {"COMPLETED"}
+        success = status in SUCCESS_PRECHECK
         finished = failed or (success and vr is not None)
         if success and vr is None:
             failed = finished = True
@@ -1646,7 +1652,7 @@ class VcfUpgradeProvider:
         if component_type == "NSX_T_MANAGER":
             # SDDC Manager reports ACTIVE for a healthy NSX cluster; older builds said STABLE.
             healthy = healthy and all(
-                str(x.get("status", "")).upper() in {"ACTIVE", "STABLE"} for x in items
+                str(x.get("status", "")).upper() in HEALTHY_NSX_CLUSTER for x in items
             )
         if component_type == "HOST":
             healthy = healthy and cluster.get("status") == "ACTIVE"
@@ -1689,14 +1695,7 @@ class VcfUpgradeProvider:
                 if st in FAIL_UPGRADE:
                     raise CommandExecutionError(f"VCF upgrade {upgrade_id} ended with {st}")
             except (SddcConnectionError, SddcHttpError) as exc:
-                if isinstance(exc, SddcHttpError) and exc.status_code not in {
-                    408,
-                    429,
-                    500,
-                    502,
-                    503,
-                    504,
-                }:
+                if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_HTTP:
                     raise
                 if not boolean(tolerate_unreachable):
                     raise

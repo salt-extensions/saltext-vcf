@@ -12,7 +12,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from saltext.vcf.clients.vcf_upgrade import ACTIVE_UPGRADE
-from saltext.vcf.clients.vcf_upgrade import FAIL_UPGRADE
+from saltext.vcf.clients.vcf_upgrade import FAIL_PRECHECK
+from saltext.vcf.clients.vcf_upgrade import SUCCESS_PRECHECK
 from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
@@ -21,6 +22,7 @@ from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
 from saltext.vcf.clients.vcf_upgrade import bundle_target_version
 from saltext.vcf.clients.vcf_upgrade import validate_schedule
 from saltext.vcf.clients.vcf_upgrade import validate_target_version
+from saltext.vcf.utils.vcf_upgrade_transport import TRANSIENT_HTTP
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcHttpError
@@ -40,12 +42,13 @@ COMPONENT_ORDER = (
 # The host SLS imports its image first. Each component then validates, prechecks, upgrades
 # and reports. "all" runs the upgrade workflow using the configured or imported image.
 STAGES = ("all", "image", "validate", "precheck", "upgrade", "report", "execute")
-PRECHECK_TERMINAL = SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED", "TIMED_OUT"}
+PRECHECK_TERMINAL = SUCCESS_PRECHECK | FAIL_PRECHECK
+DRAFT_UPGRADE_STATUSES = {"DRAFT", "PENDING"}
+EXECUTE_STAGE_STATUSES = ACTIVE_UPGRADE | SUCCESS_UPGRADE | {"DRAFT"}
 
 # SDDC Manager services can restart right after an upgrade; retry read-only validation.
 HEALTH_RETRY_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 60
-TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 
 HOST_SELECTORS = (("cluster_id", "cluster_name"), ("personality_id", "personality_name"))
 
@@ -317,7 +320,7 @@ class VcfUpgradeOrchestrator:
                 if stage == "execute":
                     return dict(result, status="SUBMITTED")
                 status = "IN_PROGRESS"
-            if status not in ACTIVE_UPGRADE | {"DRAFT", "PENDING"}:
+            if status not in ACTIVE_UPGRADE | DRAFT_UPGRADE_STATUSES:
                 raise CommandExecutionError(f"Upgrade {uid} requires reconciliation: {status}")
         if stage == "execute":
             if status in ACTIVE_UPGRADE:
@@ -384,7 +387,7 @@ class VcfUpgradeOrchestrator:
         if create_only:
             return result
         if (
-            status in {"DRAFT", "PENDING"}
+            status in DRAFT_UPGRADE_STATUSES
             and ctype != "SDDC_MANAGER"
             and spec.get("draft_mode") is not False
         ):
@@ -677,7 +680,7 @@ class VcfUpgradeOrchestrator:
             if (
                 stage == "execute"
                 and not remote.get("_retryable_task_id")
-                and remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE | {"DRAFT"}
+                and remote["status"] not in EXECUTE_STAGE_STATUSES
             ):
                 raise CommandExecutionError(f"Upgrade cannot execute from {remote['status']}")
             if spec["requires_timing"] and (
