@@ -35,7 +35,7 @@ def formula(tmp_path):
     """Use the real Salt renderer, include handling, extensions, and compiler."""
     highstates = []
 
-    def render(sls, sequence, *, test=False, options=None):
+    def render(sls, sequence=None, *, test=False, options=None, **upgrade_spec):
         opts = deepcopy(salt.config.DEFAULT_MINION_OPTS)
         opts.update(
             id="formula-test",
@@ -56,11 +56,13 @@ def formula(tmp_path):
                 "vcf_upgrade": {
                     "domain_name": "workload",
                     "target_release": "9.0.0.0",
-                    "sequence": sequence,
                     "options": options or {},
+                    **upgrade_spec,
                 }
             }
         }
+        if sequence is not None:
+            pillar["saltext.vcf"]["vcf_upgrade"]["sequence"] = sequence
         highstate = salt.state.HighState(opts, initial_pillar=pillar)
         highstates.append(highstate)
         high, errors = highstate.render_highstate({"base": [sls]})
@@ -259,6 +261,54 @@ def test_full_workflow_prepares_once_before_all_components(formula, sequence):
             )
     assert called == expected
     assert all(result[state_id]["result"] is True for state_id in expected)
+
+
+@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
+@pytest.mark.parametrize("standalone", [True, False], ids=["standalone", "full"])
+def test_single_component_pillar_runs_only_selected_component(formula, ctype, slug, standalone):
+    sls = slug if standalone else "vcf-upgrade"
+    target = "9.0.0-123"
+    engine, high, chunks = formula(
+        f"vcf-upgrade.{sls}",
+        component_type=ctype,
+        target_version=target,
+        schedule_for_later=False,
+    )
+    called, result = execute(engine, high)
+    if ctype == "HOST":
+        expected = ["vcf-upgrade-host-domain-1-upgrade"]
+        upgrade_function = "host_clusters_upgraded"
+    else:
+        expected = [
+            f"vcf-upgrade-{slug}-{step}" for step in ("validate", "precheck", "upgrade", "report")
+        ]
+        upgrade_function = "component_upgraded"
+    assert called == [RELEASE_ID, *expected]
+    assert all(result[state_id]["result"] is True for state_id in called)
+
+    (upgrade,) = [chunk for chunk in chunks if chunk["fun"] == upgrade_function]
+    assert upgrade.get("component_type") == (None if ctype == "HOST" else ctype)
+    assert upgrade["target_version"] == target
+    assert upgrade["schedule_for_later"] is False
+
+
+def test_single_host_pillar_passes_selectors_and_scheduled_execution(formula):
+    options = {"cluster_name": "management", "personality_name": "existing"}
+    scheduled_timestamp = "2099-01-01T12:00:00Z"
+    _, _, chunks = formula(
+        "vcf-upgrade.host",
+        component_type="HOST",
+        target_version="9.0.0-123",
+        options=options,
+        schedule_for_later=True,
+        scheduled_timestamp=scheduled_timestamp,
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(stage["options"] == options for stage in stages.values())
+    upgrade = stages["component_upgraded"]
+    assert upgrade["schedule_for_later"] is True
+    assert upgrade["scheduled_timestamp"] == scheduled_timestamp
 
 
 def test_full_workflow_without_enabled_components_does_not_prepare_release(formula):

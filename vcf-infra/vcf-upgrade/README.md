@@ -30,14 +30,35 @@ The formula lists the full sequence in the table and syncs the online depot.
 Every enabled component requires its own explicit `target_version` (an exact build
 or `latest`); there is no shared build default. Override
 `saltext.vcf:vcf_upgrade:sequence` with the components approved for your environment.
-For a single component, use a one-entry sequence. With `depot.type: online` and
-sync enabled, validation refreshes the catalog before looking up the selected build.
+With `depot.type: online` and sync enabled, validation refreshes the catalog
+before looking up the selected build.
 The workflow fails if an applicable component still has no matching PATCH bundle.
 
 ## Upgrade targets
 
 Set `target_release` to the domain's VCF release and `target_version` on each
-component to its exact build or explicit `latest`. Neither has a default:
+component to its exact build or explicit `latest`. Neither has a default.
+
+For a single component, `sequence` is optional. Use a one-entry sequence or set
+the component fields directly under `vcf_upgrade`, as shown below. Either form
+works with the full formula or the matching component SLS.
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    domain_name: example-management-domain
+    target_release: "9.0.2.0"
+    component_type: SDDC_MANAGER
+    target_version: "9.0.2.0.25151285"
+    schedule_for_later: false
+```
+
+Add `options` for component-specific settings. When scheduling for later, also
+set `scheduled_timestamp`. For HOST, `clusters` and `esx_version` can also be
+set directly under `vcf_upgrade`.
+
+Use a `sequence` with one or more entries to configure each component's target
+and timing:
 
 ```yaml
 saltext.vcf:
@@ -55,7 +76,8 @@ saltext.vcf:
 
 ## Component options
 
-Set these values under `options` in a component's `sequence` entry. For example:
+Set these values under `options` alongside the component's `target_version`.
+For example, in a sequence:
 
 ```yaml
 sequence:
@@ -168,7 +190,7 @@ each cluster discovered at runtime.
 
 Rerun the same state to resume. SDDC Manager supplies the current progress for each component and HOST cluster. The run
 
-- skips a component that has no `sequence` entry ("not configured");
+- skips a component that is not configured through `sequence` or `component_type`;
 - skips a component that is absent from the domain, including HCX, NSX (`NSX_T_MANAGER`,
   `NSX_EDGE`), vCenter, or an unknown cluster (`HOST`);
 - skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
