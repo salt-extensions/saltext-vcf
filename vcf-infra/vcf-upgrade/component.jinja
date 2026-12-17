@@ -1,12 +1,12 @@
 {#- Emits one VCF component as separate steps: validate -> [image for HOST] -> precheck -> upgrade -> report.
 
-- vcf-upgrade-<slug>-gate: configured components other than SDDC Manager require
+- vcf-upgrade-<slug>-gate: configured components require
       domain release preparation; vcf-upgrade.sls also waits for the previous component.
 - Not configured in pillar: only a no-op "not configured" state is emitted.
 - vcf-upgrade-<slug>[-<cluster>]-<step>, per configured entry (one per HOST cluster; a
       cluster starts after the previous cluster's report):
-        validate  no changes: target, bundle and applicability (absent / already at target
-                  components are skipped by every step)
+        validate  target, bundle and applicability; refreshes the online catalog
+                  when sync is enabled (absent / already at target components are skipped)
         precheck  bundle download, draft and prechecks; never starts the upgrade
         upgrade   executes the upgrade and waits for it to finish
         report    verifies the target version in the inventory
@@ -46,7 +46,7 @@
 {% set running_jobs = salt['saltutil.running']() %}
 {% set active_jid = running_jobs[0]['jid'] if running_jobs else '' %}
 {% set domain = cfg.get('domain_id') if cfg.get('domain_id') is not none else cfg.get('domain_name') %}
-{% set prepare_release = ctype != 'SDDC_MANAGER' and by_type.get(ctype) %}
+{% set prepare_release = by_type.get(ctype) %}
 
 {% if prepare_release %}
 include:

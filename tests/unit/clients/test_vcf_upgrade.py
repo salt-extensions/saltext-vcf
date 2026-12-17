@@ -39,6 +39,107 @@ def bundle(version="9.1.0-123", status="SUCCESSFUL", component="SDDC_MANAGER", b
     }
 
 
+@pytest.fixture
+def sddc_manager_patch_catalog():
+    """The bundle and release-catalog shapes reported for the 9.0.2 SDDC Manager patch."""
+    patch = bundle("9.0.20-25151285", "PENDING", bid="patch-25151285")
+    patch["type"] = "SDDC_MANAGER"
+    patch["components"][0].update(imageType="UNKNOWN", toVersion="9.0.2.0-25151285")
+    install = deepcopy(patch)
+    install["id"] = "install-25151285"
+    catalog = [
+        {
+            "components": [
+                {
+                    "name": "SDDC_MANAGER",
+                    "versions": [
+                        {
+                            "productVersion": "9.0.2.0.25151285",
+                            "artifacts": {
+                                "bundles": [
+                                    {"id": patch["id"], "type": "PATCH"},
+                                    {"id": install["id"], "type": "INSTALL"},
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    ]
+    return patch, {
+        "/v1/bundles": [install, patch],
+        "/v1/releases/vcf/release-components": catalog,
+    }
+
+
+def test_sddc_manager_patch_discovery_finds_the_component_build_on_the_second_page(
+    sddc_manager_patch_catalog,
+):
+    _, routes = sddc_manager_patch_catalog
+    catalog_path = "/v1/releases/vcf/release-components"
+    provider = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    request = Mock(
+        side_effect=[
+            response(data={"accessToken": "test-token"}),
+            response(data={"elements": routes["/v1/bundles"]}),
+            response(
+                data={
+                    "elements": [{"releaseVersion": "9.0.0.0", "components": []}],
+                    "pageMetadata": {"pageNumber": 1, "totalPages": 2},
+                }
+            ),
+            response(
+                data={
+                    "elements": routes[catalog_path],
+                    "pageMetadata": {"pageNumber": 2, "totalPages": 2},
+                }
+            ),
+        ]
+    )
+    provider.client.session.request = request
+
+    assert provider.list_bundle_builds("9.0.2.0", "SDDC_MANAGER", "PATCH") == ["9.0.2.0-25151285"]
+    filters = {"imageType": "PATCH", "lifecycleManagedBy": "SDDC_MANAGER_VCF"}
+    assert [
+        call.kwargs["params"]
+        for call in request.call_args_list
+        if call.args[1].endswith(catalog_path)
+    ] == [filters, {**filters, "pageNumber": 2}]
+
+
+@pytest.mark.parametrize("legacy_build", ["9.0.3.0-12345", "9.0.2.0-25151285"])
+def test_exact_sddc_patch_only_requires_catalog_for_relevant_legacy_bundles(
+    sddc_manager_patch_catalog, legacy_build
+):
+    patch, _ = sddc_manager_patch_catalog
+    typed_patch = deepcopy(patch)
+    typed_patch["components"][0]["imageType"] = "PATCH"
+    legacy = deepcopy(patch)
+    legacy["id"] = "legacy-bundle"
+    legacy["components"][0]["toVersion"] = legacy_build
+    provider = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    request = Mock(
+        side_effect=[
+            response(data={"accessToken": "test-token"}),
+            response(data={"elements": [legacy, typed_patch]}),
+            response(status=500),
+        ]
+    )
+    provider.client.session.request = request
+
+    target = "9.0.2.0.25151285"
+    if legacy_build == typed_patch["components"][0]["toVersion"]:
+        with pytest.raises(transport.SddcHttpError, match="release-components.*HTTP 500"):
+            provider.find_bundle("SDDC_MANAGER", target, image_type="PATCH")
+    else:
+        assert provider.find_bundle("SDDC_MANAGER", target, image_type="PATCH")["id"] == patch["id"]
+        assert [call.args[1].rsplit("/", 1)[-1] for call in request.call_args_list] == [
+            "tokens",
+            "bundles",
+        ]
+
+
 def response(status=200, data=None, text=None):
     obj = Mock(status_code=status)
     obj.text = json.dumps(data if data is not None else {}) if text is None else text
@@ -1003,31 +1104,46 @@ def test_expanded_host_clusters_use_component_target(workflow):
     assert [entry["target_version"] for entry in expanded] == ["9.1.0-123", "9.1.0-123"]
 
 
-@pytest.mark.parametrize("component", orchestration.COMPONENT_ORDER)
-def test_missing_target_bundle_skips_every_sls_stage(workflow, component):
+def test_host_image_is_not_imported_when_its_patch_is_missing(workflow):
     orch, provider = workflow
-    provider.inapplicable_reason = Mock(return_value=None)
     provider.find_bundle.return_value = None
-    spec = {"type": component, "skip_inapplicable": True}
-    stages = ["validate", "precheck", "upgrade", "report"]
+    provider.client.get.return_value = {"domain": {"id": "domain-1"}}
     prepare = Mock()
-    if component == "HOST":
-        spec.update(options={"cluster_id": "cluster-1"}, host_image={})
-        stages.insert(0, "image")
+    spec = {
+        "type": "HOST",
+        "skip_inapplicable": True,
+        "options": {"cluster_id": "cluster-1"},
+        "host_image": {},
+    }
 
-    for stage in stages:
-        result = _run_sequence(orch, [spec], "9.1.0-123", stage=stage, prepare_host_image=prepare)
-        assert result["changed"] is False
-        assert "no upgrade bundle in the depot for target 9.1.0-123" in result["comment"]
-        assert result["data"]["sequence"][0]["skipped"] is True
-    provider.inapplicable_reason.assert_not_called()
+    with pytest.raises(ERROR, match="no matching PATCH bundle"):
+        _run_sequence(orch, [spec], stage="image", prepare_host_image=prepare)
+
     prepare.assert_not_called()
     provider.create_upgrade.assert_not_called()
 
 
-def test_sequence_continues_when_one_target_bundle_is_missing(workflow):
+def test_missing_optional_resource_skips_before_depot_refresh(workflow):
+    orch, provider = workflow
+    provider.resolve_upgrade_resource = api.VcfUpgradeProvider.resolve_upgrade_resource.__get__(
+        provider
+    )
+    provider.client.get.return_value = {"id": "domain-1", "vcenters": []}
+    provider.sync_depot = Mock()
+
+    result = _run_sequence(orch, [{"type": "VCENTER", "skip_inapplicable": True}], sync_depot=True)
+
+    assert result["data"]["sequence"] == [
+        {"component": "VCENTER", "reason": "the domain has no vCenter", "skipped": True}
+    ]
+    provider.sync_depot.assert_not_called()
+    provider.find_bundle.assert_not_called()
+
+
+def test_sequence_continues_when_component_without_bundle_is_absent(workflow):
     orch, provider = workflow
     provider.inapplicable_reason = Mock(return_value=None)
+    provider.client.get.return_value = {"hcxManagers": []}
     provider.find_bundle.side_effect = lambda component, *_, **kw: (
         bundle(component=component) if component == "SDDC_MANAGER" else None
     )
@@ -1950,6 +2066,15 @@ class SimulatedSddc:
         self.prechecked = set()
         self.calls = []
         self.components = ["SDDC_MANAGER", "NSX_T_MANAGER", "VCENTER", "HOST"]
+        self.bundles = {
+            component: bundle(component=component, bid=component) for component in self.components
+        }
+        self.sddc_target = "9.1.0.0.456"
+        self.sddc_release = "9.1.0.0"
+        self.sddc_version = "9.1.0.0-456"
+        self.bundles["SDDC_MANAGER"]["components"][0]["toVersion"] = self.sddc_target
+        self.release_catalog = []
+        self.bundle_download_result = "SUCCESSFUL"
 
     def request(self, method, url, **kwargs):  # pylint: disable=too-many-return-statements
         from urllib.parse import urlsplit
@@ -1975,15 +2100,12 @@ class SimulatedSddc:
                     }
                 )
             if path == "/v1/bundles":
-                return response(
-                    data={"elements": [bundle(component=c, bid=c) for c in self.components]}
-                )
+                return response(data={"elements": list(self.bundles.values())})
+            if path == "/v1/releases/vcf/release-components":
+                assert kwargs["params"]["imageType"] == "PATCH"
+                return response(data={"elements": self.release_catalog})
             if path.startswith("/v1/bundles/"):
-                ctype = path.rsplit("/", 1)[-1]
-                detail = bundle(component=ctype, bid=ctype)
-                if ctype == "SDDC_MANAGER":
-                    detail["components"][0]["toVersion"] = "9.1.0.0.456"
-                return response(data=detail)
+                return response(data=self.bundles[path.rsplit("/", 1)[-1]])
             if path == "/v1/clusters/cluster-1":
                 return response(
                     data={
@@ -2010,7 +2132,7 @@ class SimulatedSddc:
                             {
                                 "domain": {"id": "domain-1"},
                                 "fqdn": "manager.test",
-                                "version": "9.1.0.0-456",
+                                "version": self.sddc_version,
                             }
                         ]
                     }
@@ -2040,6 +2162,10 @@ class SimulatedSddc:
                 return response(data={"status": "COMPLETED", "validationResult": {}})
         if method == "POST":
             if path == "/v1/upgrades":
+                bundle = self.bundles[body["bundleId"]]
+                component = bundle["components"][0]
+                if component["type"] == "SDDC_MANAGER":
+                    self.sddc_version = component["toVersion"]
                 uid = "upgrade-" + str(len(self.upgrades))
                 self.upgrades[uid] = {
                     **body,
@@ -2060,7 +2186,7 @@ class SimulatedSddc:
             if path == "/v1/system/check-sets/queries":
                 resource = body["domains"][0]["resources"][0]
                 if resource["resourceType"] == "SDDC_MANAGER":
-                    assert resource["resourceTargetVersion"] == "9.1.0.0.456"
+                    assert resource["resourceTargetVersion"] == self.sddc_target
                     return response(
                         data={
                             "queryId": "query-1",
@@ -2105,7 +2231,7 @@ class SimulatedSddc:
                     assert body["resources"][0]["checkSets"] == [{"checkSetId": "selected-1"}]
                     self.prechecked.add(uid)
                 else:
-                    assert body["metadata"]["targetVersion"] == "9.1.0.0"
+                    assert body["metadata"]["targetVersion"] == self.sddc_release
                     assert body["resources"] == [
                         {
                             "resourceId": "manager.test",
@@ -2120,6 +2246,10 @@ class SimulatedSddc:
                         }
                     ]
                 return response(202, {"id": "run-1"})
+        if method == "PATCH" and path.startswith("/v1/bundles/"):
+            assert body == {"bundleDownloadSpec": {"downloadNow": True}}
+            self.bundles[path.rsplit("/", 1)[-1]]["downloadStatus"] = self.bundle_download_result
+            return response(202, {"id": "download-task"})
         if method == "PATCH" and path.startswith("/v1/upgrades/"):
             uid = path.rsplit("/", 1)[-1]
             assert uid in self.prechecked, "Draft execution must follow prechecks"
@@ -2162,6 +2292,85 @@ def test_real_transport_whole_sequence_and_idempotent_rerun(tmp_path, selector):
     assert sum(path == "/v1/domains" for _, path, _ in server.calls) == (
         2 if "domain_name" in selector else 0
     )
+
+
+@pytest.mark.parametrize("outcome", ["missing-patch", "download-failed", "downloaded"])
+def test_sddc_manager_upgrade_requires_a_catalog_patch_and_successful_download(
+    tmp_path, monkeypatch, sddc_manager_patch_catalog, outcome
+):
+    patch, routes = sddc_manager_patch_catalog
+    server = SimulatedSddc()
+    server.bundles = {item["id"]: item for item in routes["/v1/bundles"]}
+    server.release_catalog = routes["/v1/releases/vcf/release-components"]
+    server.sddc_target = "9.0.2.0-25151285"
+    server.sddc_release = "9.0.2.0"
+    server.sddc_version = "9.0.0.0.24703748"
+    if outcome == "missing-patch":
+        del server.bundles[patch["id"]]
+    elif outcome == "download-failed":
+        server.bundle_download_result = "FAILED"
+    provider = api.VcfUpgradeProvider("manager.test", "u", "p")
+    provider.client.session.request = server.request
+    orch = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(execution, "_u", dict)
+    monkeypatch.setattr(states, "__opts__", {}, raising=False)
+    monkeypatch.setattr(states, "__salt__", {"vcf_upgrade.run": execution.run}, raising=False)
+    args = {
+        "component_type": "SDDC_MANAGER",
+        "target_version": "9.0.2.0.25151285",
+        "domain_id": "domain-1",
+        "schedule_for_later": False,
+        "skip_inapplicable": True,
+    }
+
+    validation = states.component_validated("validate", **args)
+    if outcome == "missing-patch":
+        assert validation["result"] is False
+        assert "no matching PATCH bundle" in validation["comment"]
+        assert not any(method == "PATCH" for method, _, _ in server.calls)
+        assert not server.upgrades
+        return
+
+    assert validation["result"] is True
+    precheck = states.component_prechecked("precheck", **args)
+    assert not server.upgrades
+    download = ("PATCH", f"/v1/bundles/{patch['id']}")
+    operations = [(method, path) for method, path, _ in server.calls]
+    writes = [
+        (method, path)
+        for method, path in operations
+        if method in {"PATCH", "POST"} and path != "/v1/tokens"
+    ]
+
+    if outcome == "download-failed":
+        assert precheck["result"] is False
+        assert "download ended with FAILED" in precheck["comment"]
+        assert writes == [download]
+        return
+
+    assert precheck["result"] is True
+    assert writes == [
+        download,
+        ("POST", "/v1/system/check-sets/queries"),
+        ("POST", "/v1/system/check-sets"),
+    ]
+    assert ("GET", download[1]) in operations[
+        operations.index(download) + 1 : operations.index(("POST", "/v1/system/check-sets/queries"))
+    ]
+    assert states.component_upgraded("upgrade", **args)["result"] is True
+    (upgrade,) = server.upgrades.values()
+    assert upgrade["bundleId"] == patch["id"]
+    assert upgrade["resourceUpgradeSpecs"][0]["toVersion"] == server.sddc_target
+    assert server.sddc_version == server.sddc_target
+
+    # Later reads can expose the explicit image type. The completed upgrade must still match.
+    patch["components"][0]["imageType"] = "PATCH"
+    assert states.component_reported("report", **args)["result"] is True
+    rerun = states.component_upgraded("upgrade", **args)
+    assert rerun["result"] is True
+    assert rerun["changes"] == {}
+    assert len(server.upgrades) == 1
 
 
 def test_inventory_version_layouts():
@@ -3506,22 +3715,31 @@ def release_provider(provider):
     return provider, saved, domain, nsx, validation
 
 
-def test_prepare_release_validates_saves_and_is_idempotent(release_provider):
+@pytest.mark.parametrize("previous_release", ["", "9.0.0.0"])
+def test_prepare_release_validates_saves_and_is_idempotent(release_provider, previous_release):
     provider, saved, _, _, _ = release_provider
-    result = provider.prepare_domain_release("9.0.0.0", "domain-1")
-    assert result["changed"] is True
+    if previous_release:
+        saved.update(
+            targetVersion=previous_release,
+            targetSddcManagerVersion="9.0.0.0.24703748",
+            patches=[{"productType": "SDDC_MANAGER", "version": "9.0.0.0.24703748"}],
+        )
+
+    assert provider.prepare_domain_release("9.0.2.0", "domain-1")["changed"] is True
     provider.client.post.assert_called_once_with(
-        "/v1/releases/domains/domain-1/validations", {"targetVersion": "9.0.0.0"}, expected=(202,)
+        "/v1/releases/domains/domain-1/validations", {"targetVersion": "9.0.2.0"}, expected=(202,)
     )
-    assert saved["targetVersion"] == "9.0.0.0"
-    assert not provider.prepare_domain_release("9.0.0.0", "domain-1")["changed"]
+    assert saved["targetVersion"] == "9.0.2.0"
+    assert not provider.prepare_domain_release("9.0.2.0", "domain-1")["changed"]
     assert provider.client.post.call_count == provider.client.patch.call_count == 1
 
 
 def test_prepare_release_test_mode_only_reads(release_provider):
     provider, saved, _, _, _ = release_provider
-    assert provider.prepare_domain_release("9.0.0.0", "domain-1", dry_run=True)["changed"]
-    assert saved["targetVersion"] == ""
+    saved["targetVersion"] = "9.0.0.0"
+
+    assert provider.prepare_domain_release("9.0.2.0", "domain-1", dry_run=True)["changed"]
+    assert saved["targetVersion"] == "9.0.0.0"
     provider.client.post.assert_not_called()
     provider.client.patch.assert_not_called()
 
@@ -3537,23 +3755,21 @@ def test_prepare_release_requires_exact_vcf_release(provider, target):
 
 
 @pytest.mark.parametrize(
-    "change",
+    "plan",
     [
-        {"targetVersion": "5.2.1.0"},
-        {"patches": [{"productType": "NSX_T_MANAGER", "version": "9"}]},
-        {"targetSddcManagerVersion": "9.0.0.0.24703748"},
-        {"isCustomizedBom": True},
-        {"targetVxRailVersion": "9.0"},
-        {"upgradeSequence": {"optimizedMaintenanceWindow": True}},
+        {"targetVersion": "9.0.0.0", "isCustomizedBom": True},
+        {"targetVersion": "9.0.0.0", "upgradeSequence": {"optimizedMaintenanceWindow": True}},
+        {"targetVersion": "9.0.0.0", "targetVxRailVersion": "9.0.0"},
+        {"targetVersion": "", "patches": [{"productType": "NSX_T_MANAGER", "version": "9"}]},
     ],
 )
-def test_prepare_release_preserves_conflicting_and_partial_plans(release_provider, change):
+def test_prepare_release_preserves_customized_and_incomplete_plans(release_provider, plan):
     provider, saved, _, _, _ = release_provider
-    saved.update(change)
-    before = deepcopy(saved)
-    with pytest.raises(ERROR, match="conflicting or partially"):
-        provider.prepare_domain_release("9.0.0.0", "domain-1")
-    assert saved == before
+    saved.update(plan)
+
+    with pytest.raises(ERROR, match="customized or incomplete"):
+        provider.prepare_domain_release("9.0.2.0", "domain-1")
+
     provider.client.post.assert_not_called()
     provider.client.patch.assert_not_called()
 
@@ -3607,7 +3823,8 @@ def test_prepare_release_polls_validation(release_provider, monkeypatch):
 def test_prepare_release_validation_failure_does_not_save(
     release_provider, execution_status, result_status
 ):
-    provider, _, _, _, validation = release_provider
+    provider, saved, _, _, validation = release_provider
+    saved["targetVersion"] = "9.0.0.0"
     validation.update(executionStatus=execution_status, resultStatus=result_status)
     validation["validationChecks"] = [
         {
@@ -3618,8 +3835,9 @@ def test_prepare_release_validation_failure_does_not_save(
     ]
     provider.client.post.return_value = validation
     with pytest.raises(ERROR, match="validation-1"):
-        provider.prepare_domain_release("9.0.0.0", "domain-1")
+        provider.prepare_domain_release("9.0.2.0", "domain-1")
     provider.client.patch.assert_not_called()
+    assert saved["targetVersion"] == "9.0.0.0"
 
 
 def test_prepare_release_validation_timeout_does_not_save(release_provider, monkeypatch):

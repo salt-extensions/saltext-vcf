@@ -86,7 +86,8 @@ def host_clusters_upgraded(name, **kwargs):
 
 
 def component_validated(name, **kwargs):
-    """Validate one component (target, bundle, applicability) without changing anything."""
+    """Validate the component and refresh the online depot when enabled."""
+
     return _call(name, "vcf_upgrade.run", stage="validate", **kwargs)
 
 
