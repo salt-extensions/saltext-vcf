@@ -140,6 +140,85 @@ def test_exact_sddc_patch_only_requires_catalog_for_relevant_legacy_bundles(
         ]
 
 
+@pytest.mark.parametrize(
+    "record,field,value",
+    [
+        pytest.param("component", "name", "VCENTER", id="different-catalog-component"),
+        pytest.param("version", "productVersion", "9.0.2.0100-25151285", id="different-release"),
+        pytest.param("version", "productVersion", "9.0.2.0-25151286", id="different-build"),
+        pytest.param("artifact", "id", "another-bundle", id="different-bundle-id"),
+        pytest.param("artifact", "type", "INSTALL", id="different-catalog-image-type"),
+        pytest.param("depot", "imageType", "INSTALL", id="explicit-install"),
+        pytest.param("depot", "toVersion", "9.0.2.0", id="buildless-depot-version"),
+    ],
+)
+def test_sddc_unknown_bundle_requires_exact_catalog_evidence(
+    sddc_manager_patch_catalog, record, field, value
+):
+    patch, routes = sddc_manager_patch_catalog
+    component = routes["/v1/releases/vcf/release-components"][0]["components"][0]
+    version = component["versions"][0]
+    records = {
+        "component": component,
+        "version": version,
+        "artifact": version["artifacts"]["bundles"][0],
+        "depot": patch["components"][0],
+    }
+    records[record][field] = value
+    server = SimulatedSddc()
+    server.bundles = {patch["id"]: patch}
+    server.release_catalog = routes["/v1/releases/vcf/release-components"]
+    client = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    client.client.session.request = server.request
+
+    assert client.find_bundle("SDDC_MANAGER", "9.0.2.0", image_type="PATCH") is None
+    catalog_calls = [path for _, path, _ in server.calls if path.endswith("/release-components")]
+    assert len(catalog_calls) == (0 if record == "depot" else 1)
+
+
+def test_catalog_confirmed_downloaded_patch_keeps_precedence(sddc_manager_patch_catalog):
+    patch, routes = sddc_manager_patch_catalog
+    patch["downloadStatus"] = "SUCCESSFUL"
+    typed = deepcopy(patch)
+    typed.update(id="typed-pending", downloadStatus="PENDING")
+    typed["components"][0]["imageType"] = "PATCH"
+    unconfirmed = deepcopy(patch)
+    unconfirmed["id"] = "unconfirmed-downloaded"
+    catalog = routes["/v1/releases/vcf/release-components"]
+    catalog[0]["components"][0]["versions"].append(
+        {
+            "productVersion": "invalid-catalog-version",
+            "artifacts": {"bundles": [{"id": "absent-from-depot", "type": "PATCH"}]},
+        }
+    )
+    server = SimulatedSddc()
+    server.bundles = {row["id"]: row for row in (unconfirmed, typed, patch)}
+    server.release_catalog = catalog
+    client = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    client.client.session.request = server.request
+
+    selected = client.find_bundle("SDDC_MANAGER", "9.0.2.0.25151285", image_type="PATCH")
+    assert selected["id"] == patch["id"]
+    assert selected["version"] == "9.0.20-25151285"
+    assert api.bundle_target_version(selected) == "9.0.2.0-25151285"
+    assert sum(path.endswith("/release-components") for _, path, _ in server.calls) == 1
+    assert client.latest_bundle("SDDC_MANAGER", image_type="PATCH")["id"] == patch["id"]
+
+
+def test_explicit_depot_image_queries_bypass_catalog(sddc_manager_patch_catalog):
+    patch, _ = sddc_manager_patch_catalog
+    server = SimulatedSddc()
+    server.bundles[patch["id"]] = patch
+    client = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    client.client.session.request = server.request
+
+    assert client.list_bundle_builds("", "SDDC_MANAGER", "UNKNOWN") == [patch["version"]]
+    assert client.list_bundle_builds("", "VCENTER", "PATCH") == [
+        server.bundles["VCENTER"]["version"]
+    ]
+    assert not any(path.endswith("/release-components") for _, path, _ in server.calls)
+
+
 def response(status=200, data=None, text=None):
     obj = Mock(status_code=status)
     obj.text = json.dumps(data if data is not None else {}) if text is None else text
@@ -241,16 +320,32 @@ def test_invalid_json_and_absolute_paths_rejected():
         obj.get("https://other.test/v1/domains")
 
 
-def test_pagination():
+@pytest.mark.parametrize("first_page", [0, 1])
+def test_pagination_follows_endpoint_numbering_by_default(first_page):
     obj = transport.SddcManagerClient("manager.test", "u", "secret")
+    pages = range(first_page, first_page + 3)
     obj.get = Mock(
         side_effect=[
-            {"elements": [1], "pageMetadata": {"pageNumber": 0, "totalPages": 2}},
-            {"elements": [2], "pageMetadata": {"pageNumber": 1, "totalPages": 2}},
+            {"elements": [item], "pageMetadata": {"pageNumber": page, "totalPages": 3}}
+            for item, page in enumerate(pages, start=1)
         ]
     )
-    assert obj.elements("/v1/bundles") == [1, 2]
-    assert obj.get.call_args.kwargs["params"] == {"pageNumber": 1}
+    filters = {"domainId": "domain-1"}
+    assert obj.elements("/v1/bundles", filters) == [1, 2, 3]
+    assert [call.kwargs["params"] for call in obj.get.call_args_list] == [
+        filters,
+        {**filters, "pageNumber": first_page + 1},
+        {**filters, "pageNumber": first_page + 2},
+    ]
+
+
+def test_pagination_requires_the_first_page_number_when_more_pages_exist():
+    obj = transport.SddcManagerClient("manager.test", "u", "secret")
+    obj.get = Mock(return_value={"elements": [1], "pageMetadata": {"totalPages": 2}})
+
+    with pytest.raises(ERROR, match="Missing pageNumber for paginated response"):
+        obj.elements("/v1/bundles")
+    obj.get.assert_called_once_with("/v1/bundles", params=None)
 
 
 def test_detect_current_release_uses_releases_api(provider):
@@ -2363,6 +2458,13 @@ def test_sddc_manager_upgrade_requires_a_catalog_patch_and_successful_download(
     assert upgrade["bundleId"] == patch["id"]
     assert upgrade["resourceUpgradeSpecs"][0]["toVersion"] == server.sddc_target
     assert server.sddc_version == server.sddc_target
+    completed_status = upgrade["status"]
+    upgrade["status"] = "IN_PROGRESS"
+    active = provider.active_bundle("domain-1", "SDDC_MANAGER", {})
+    assert active["id"] == patch["id"]
+    assert api.bundle_target_version(active) == server.sddc_target
+    upgrade["status"] = completed_status
+    assert states.component_reported("report", **args)["result"] is True
 
     # Later reads can expose the explicit image type. The completed upgrade must still match.
     patch["components"][0]["imageType"] = "PATCH"
