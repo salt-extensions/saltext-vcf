@@ -14,6 +14,18 @@ except ImportError:
         """Execution failure when running outside Salt."""
 
 
+SUCCESS_TASK = {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}
+FAIL_TASK = {
+    "FAILED",
+    "CANCELLED",
+    "COMPLETED_WITH_FAILURE",
+    "ERROR",
+    "COMPLETED_WITH_WARNING",
+    "SKIPPED",
+}
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+
+
 class SddcConnectionError(CommandExecutionError):
     """A request failed before a usable HTTP response was received."""
 
@@ -21,7 +33,8 @@ class SddcConnectionError(CommandExecutionError):
 class SddcHttpError(CommandExecutionError):
     """An HTTP failure with a status available to read-only polling policy."""
 
-    def __init__(self, method, path, status_code, detail=None):
+    def __init__(self, method, path, status_code, detail=None, *, error_code=None):
+        self.error_code = error_code
         self.status_code = status_code
         message = f"SDDC Manager API {method} {path} failed: HTTP {status_code}"
         if detail:
@@ -102,14 +115,10 @@ class SddcManagerClient:
         self._token = token
         return token
 
-    def _error_detail(self, path, response):
+    def _error_detail(self, path, response, data):
         """SDDC Manager's own error text; only whitelisted fields, never the request body."""
         if path.startswith("/v1/tokens"):
             return None
-        try:
-            data = response.json()
-        except ValueError:
-            data = None
         if isinstance(data, dict):
             parts = [data.get("errorCode"), data.get("message"), data.get("remediationMessage")]
             for cause in data.get("causes") or []:
@@ -161,8 +170,16 @@ class SddcManagerClient:
             if response.status_code == 401 and auth and attempt == 0:
                 continue
             if response.status_code not in expected:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
                 raise SddcHttpError(
-                    method, path, response.status_code, self._error_detail(path, response)
+                    method,
+                    path,
+                    response.status_code,
+                    self._error_detail(path, response, error),
+                    error_code=error.get("errorCode") if isinstance(error, dict) else None,
                 )
             if not response.text.strip():
                 return {}
@@ -172,6 +189,8 @@ class SddcManagerClient:
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned invalid JSON"
                 ) from None
+            if method == "GET" and path == "/v1/system/check-sets" and isinstance(data, list):
+                return data
             if not isinstance(data, dict):
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned a non-object response"
@@ -188,42 +207,45 @@ class SddcManagerClient:
         return self._request_raw("PATCH", path, json=body, expected=expected)
 
     def elements(self, path, params=None):
-        """Read every page using VCF's zero-based page metadata."""
+        """Read all pages, using the first response to infer page numbering."""
         params = dict(params or {})
         out = []
-        page = 0
+        pages_read = 0
+        total_pages = 1
+        requested_page = None
         while True:
             data = self.get(path, params=params or None)
             rows = data.get("elements")
             if not isinstance(rows, list):
                 raise CommandExecutionError(f"Missing elements list in {path}")
-            out.extend(rows)
             metadata = data.get("pageMetadata") or {}
-            total = int(metadata.get("totalPages", 1))
-            if page + 1 >= total:
-                return out
-            if not rows or int(metadata.get("pageNumber", page)) != page:
+            page_number = metadata.get("pageNumber")
+            page = int(page_number) if page_number is not None else requested_page
+            if requested_page is not None and page != requested_page:
                 raise CommandExecutionError(f"Invalid pagination in {path}")
-            page += 1
-            params["pageNumber"] = page
+            out.extend(rows)
+            pages_read += 1
+            total_pages = int(metadata.get("totalPages", total_pages))
+            if pages_read >= total_pages:
+                return out
+            if page is None:
+                raise CommandExecutionError(f"Missing pageNumber for paginated response in {path}")
+            if not rows:
+                raise CommandExecutionError(f"Invalid pagination in {path}")
+            requested_page = page + 1
+            params = {**params, "pageNumber": requested_page}
 
-    def get_task(self, task_id):
-        return self.get(f"/v1/tasks/{task_id}")
+    def get_task(self, task_id, *, collection="/v1/tasks"):
+        return self.get(f"{collection}/{task_id}")
 
-    def wait_task(self, task_id, timeout=3600, interval=30):
+    def wait_task(self, task_id, timeout=3600, interval=30, *, collection="/v1/tasks"):
         deadline, interval = poll_settings(timeout, interval)
         while time.monotonic() < deadline:
-            last = self.get_task(task_id)
+            last = self.get_task(task_id, collection=collection)
             status = str(last.get("status", "UNKNOWN")).upper()
-            if status in {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}:
+            if status in SUCCESS_TASK:
                 return last
-            if status in {
-                "FAILED",
-                "CANCELLED",
-                "COMPLETED_WITH_FAILURE",
-                "ERROR",
-                "COMPLETED_WITH_WARNING",
-            }:
+            if status in FAIL_TASK:
                 raise CommandExecutionError(f"SDDC task {task_id} ended with {status}")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for SDDC task {task_id}")

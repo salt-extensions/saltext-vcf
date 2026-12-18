@@ -15,9 +15,25 @@
   {% do vcenter.update({'password': salt['vault.read_secret'](vcenter['vault_path'], 'password')}) %}
 {% endif %}
 
-{#- Group the requested components by type. Without an explicit `sequence`, the single
-    `component_type` request is used. A component with no entry is skipped by its SLS. -#}
-{% set items = cfg.sequence if cfg.sequence is not none else [{'type': cfg.component_type, 'options': cfg.options, 'clusters': cfg.get('clusters'), 'esx_version': cfg.get('esx_version')}] %}
+{% set items = cfg.sequence or [] %}
+{% set requested = vcf_pillar.get('vcf_upgrade') or {} %}
+{% if requested.get('component_type') is not none %}
+{%   if 'sequence' in requested %}
+{{     raise('Set either vcf_upgrade.component_type or vcf_upgrade.sequence') }}
+{%   endif %}
+{%   set ctype = requested.component_type | upper %}
+{%   if ctype not in (defaults.sequence | map(attribute='type') | list) %}
+{{     raise('Unsupported vcf_upgrade.component_type: ' ~ ctype) }}
+{%   endif %}
+{%   if not requested.get('target_version') %}
+{{     raise('Set vcf_upgrade.target_version for ' ~ ctype) }}
+{%   endif %}
+{%   set entry = {'type': ctype, 'target_version': requested.target_version} %}
+{%   for key in ['options', 'schedule_for_later', 'scheduled_timestamp', 'draft_mode', 'clusters', 'esx_version'] if key in requested %}
+{%     do entry.update({key: requested[key]}) %}
+{%   endfor %}
+{%   set items = [entry] %}
+{% endif %}
 {% set by_type = {} %}
 {% for raw in items %}
 {%   set entry = {'type': raw} if raw is string else raw %}
