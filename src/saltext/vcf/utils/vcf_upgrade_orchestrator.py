@@ -51,7 +51,7 @@ EXECUTE_STAGE_STATUSES = ACTIVE_UPGRADE | SUCCESS_UPGRADE | {"DRAFT"}
 HEALTH_RETRY_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 60
 
-HOST_SELECTORS = (("cluster_id", "cluster_name"), ("personality_id", "personality_name"))
+SELECTOR_PAIRS = (("cluster_id", "cluster_name"), ("personality_id", "personality_name"))
 
 
 @dataclass(frozen=True)
@@ -113,7 +113,7 @@ def layer_options(base, override):
     """Merge options. A selector in ``override`` replaces both of its forms in ``base``."""
     merged = dict(base or {})
     override = override or {}
-    for pair in HOST_SELECTORS:
+    for pair in SELECTOR_PAIRS:
         if any(override.get(key) is not None for key in pair):
             for key in pair:
                 merged.pop(key, None)
@@ -324,6 +324,21 @@ class VcfUpgradeOrchestrator:
         spec["submission"] = submission
         spec["payload"] = self._build_payload(spec, plan)
 
+    def _assess(self, spec, plan):
+        decision = self.provider.assess_upgrade(
+            spec["type"], plan["domainId"], spec["bundle"], spec["options"]
+        )
+        self.log.info(
+            "VCF %s domain=%s bundle=%s resource=%s applicability=%s source=%s",
+            spec["type"],
+            plan["domainId"],
+            plan["bundleId"],
+            plan["resourceId"],
+            decision.status,
+            decision.source,
+        )
+        return decision
+
     def _component(self, spec, plan, remote, life, stage, create_only):
         ctype, options = spec["type"], spec.get("options") or {}
         submission = spec["submission"]
@@ -399,6 +414,11 @@ class VcfUpgradeOrchestrator:
                 bundle=spec["bundle"],
             )
             result["changed"] = downloaded["changed"]
+            spec["bundle"] = dict(spec["bundle"], downloadStatus="SUCCESSFUL")
+            decision = self._assess(spec, plan)
+            if decision.status == "COMPLETED":
+                return dict(result, status="COMPLETED", skipped=True, source=decision.source)
+            decision.check(ctype, plan["domainId"], plan["bundleId"])
             if not submission.uses_draft:
                 result["changed"] |= self._precheck(None, plan, ctype, life)
                 if stage == "precheck":
@@ -430,6 +450,8 @@ class VcfUpgradeOrchestrator:
                         "Creation outcome unknown; inspect SDDC Manager tasks before retrying"
                     ) from exc
                 return self._component(spec, plan, recovered, life, stage, create_only)
+            if created.get("skipped"):
+                return dict(result, status="COMPLETED", skipped=True, source=created["source"])
             uid = created["upgradeId"]
             result.update(changed=True, upgradeId=uid, draftModeUsed=created["draftModeUsed"])
             status = "PENDING" if created["draftModeUsed"] else "IN_PROGRESS"
@@ -519,8 +541,10 @@ class VcfUpgradeOrchestrator:
                 set(inspect.signature(VcfUpgradeProvider.build_upgrade_payload).parameters)
                 - reserved
             )
+            if spec["type"] in {"HOST", "NSX_EDGE"}:
+                valid.add("cluster_name")
             if spec["type"] == "HOST":
-                valid.update({"cluster_name", "personality_name"})
+                valid.add("personality_name")
                 if "personality_id" in options or "personality_name" in options:
                     spec.pop("host_image", None)
                 if options.get("cluster_id") is None and "cluster_name" in options and (
@@ -644,19 +668,28 @@ class VcfUpgradeOrchestrator:
         results = []
         scoped = []
         for spec in expanded:
-            if spec["type"] == "HOST" and "cluster_name" in spec["options"]:
-                name = spec["options"].pop("cluster_name")
-                if spec["options"].get("cluster_id") is None:
-                    spec["options"]["cluster_id"] = self.provider.resolve_cluster_id(domain, name)
-            if spec["type"] == "HOST" and "personality_name" in spec["options"]:
-                name = spec["options"].pop("personality_name")
-                if spec["options"].get("personality_id") is None:
+            ctype = spec["type"]
+            options = spec["options"]
+            if ctype == "NSX_EDGE":
+                cluster_id = options.pop("cluster_id", None)
+                cluster_name = options.pop("cluster_name", None)
+                if cluster_id is not None or cluster_name is not None:
+                    edge = self.provider.resolve_edge_cluster(
+                        domain, cluster_id=cluster_id, cluster_name=cluster_name
+                    )
+                    options["cluster_id"] = edge["id"]
+            if ctype == "HOST" and "cluster_name" in options:
+                name = options.pop("cluster_name")
+                if options.get("cluster_id") is None:
+                    options["cluster_id"] = self.provider.resolve_cluster_id(domain, name)
+            if ctype == "HOST" and "personality_name" in options:
+                name = options.pop("personality_name")
+                if options.get("personality_id") is None:
                     personality_id = self.provider.find_personality(name)
                     if personality_id is None:
                         raise CommandExecutionError(f"No personality named {name!r} found")
-                    spec["options"]["personality_id"] = personality_id
-            ctype = spec["type"]
-            cluster = spec["options"].get("cluster_id")
+                    options["personality_id"] = personality_id
+            cluster = options.get("cluster_id")
             try:
                 spec["resource_id"] = self.provider.resolve_upgrade_resource(domain, ctype, cluster)
             except CommandExecutionError:
@@ -709,6 +742,17 @@ class VcfUpgradeOrchestrator:
                 "sddcManager": urlsplit(self.provider.client.base_url).hostname,
             }
             options = dict(spec.get("options") or {})
+            if "host_image" in spec:
+                identity = [
+                    domain,
+                    options["cluster_id"],
+                    bundle["id"],
+                    spec["host_image"].get("esx_version"),
+                ]
+                name = "esx-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+                personality = self.provider.find_personality(name)
+                if personality:
+                    options["personality_id"] = personality
             remote = self.provider.find_upgrade(domain, bundle["id"], ctype, options)
             if stage == "execute" and (not remote or remote.get("id") != expected_upgrade_id):
                 raise CommandExecutionError(
@@ -729,25 +773,37 @@ class VcfUpgradeOrchestrator:
                     future=True,
                 )
             if skip and not remote:
-                reason = self.provider.inapplicable_reason(
-                    ctype,
-                    domain,
-                    plan["targetVersion"],
-                    options.get("cluster_id"),
-                    bundle_id=bundle["id"],
+                reason = self.provider.component_absence_reason(
+                    ctype, domain, options.get("cluster_id")
                 )
                 if reason:
                     results.append({"component": spec["name"], "reason": reason, "skipped": True})
                     continue
+            if (
+                remote
+                and remote["status"] in SUCCESS_UPGRADE
+                and "host_image" in spec
+                and not personality
+            ):
+                remote = None
+            if not remote:
+                decision = self._assess(spec, plan)
+                if decision.status == "COMPLETED":
+                    result = {
+                        "component": spec["name"],
+                        **plan,
+                        "status": "COMPLETED",
+                        "reason": f"confirmed complete by {decision.source}",
+                        "skipped": True,
+                    }
+                    if stage in {"report", "all"}:
+                        result["health"] = self._health(plan, ctype, options)
+                    results.append(result)
+                    continue
+                spec["assessment"] = decision
+                if decision.status != "PENDING" or not pending:
+                    decision.check(ctype, domain, bundle["id"])
             if "host_image" in spec:
-                identity = [
-                    domain,
-                    options["cluster_id"],
-                    bundle["id"],
-                    spec["host_image"].get("esx_version"),
-                ]
-                name = "esx-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
-                personality = self.provider.find_personality(name)
                 personality = self._host_personality(remote, personality)
                 if stage == "image":
                     if personality:
@@ -779,18 +835,33 @@ class VcfUpgradeOrchestrator:
                     spec["type"],
                     spec.get("options") or {},
                 )
+                if not remote:
+                    decision = self._assess(spec, plan)
+                    decision.check(spec["type"], domain, plan["bundleId"])
+                    if decision.status == "COMPLETED":
+                        results.append(
+                            {
+                                "component": spec["name"],
+                                **plan,
+                                "status": "COMPLETED",
+                                "skipped": True,
+                            }
+                        )
+                        continue
             if validating:
                 complete = remote and remote.get("status") in SUCCESS_UPGRADE
                 if remote and "payload" in spec:
                     self.provider.validate_recovered_options(remote, spec["payload"])
                 if complete:
                     self._health(plan, spec["type"], spec.get("options") or {})
+                decision = spec.get("assessment")
                 results.append(
                     {
                         "component": spec["name"],
                         **plan,
                         "upgradeId": remote.get("id") if remote else None,
-                        "status": remote.get("status") if remote else "PENDING",
+                        "status": remote.get("status") if remote else decision.status,
+                        **({"source": decision.source} if decision else {}),
                         "changed": bool(dry_run and not complete),
                         "dryRun": True,
                     }
@@ -811,6 +882,8 @@ class VcfUpgradeOrchestrator:
                 result = self._component(spec, plan, remote, life, stage, create_only)
                 results.append({**plan, **result})
         comment = f"VCF upgrade stage {stage}"
+        if any(r.get("status") == "DEFERRED" for r in results):
+            comment += " (applicability deferred to server validation)"
         if all(r.get("reason") for r in results):
             comment = "VCF upgrade skipped for " + ", ".join(
                 f"{r['component']} ({r['reason']})" for r in results

@@ -77,10 +77,12 @@ notify-vcf-upgrade-{{ slug }}-gate:
 {% for entry in by_type.get(ctype, []) %}
 {%   if ctype == 'HOST' %}
 {%     set clusters = entry.get('clusters') or [] %}
-{%     set option_cluster_present = (entry.get('options') or {}).get('cluster_id') is not none %}
-{%     set option_name_present = 'cluster_name' in (entry.get('options') or {}) %}
-{%     if not clusters and (option_cluster_present or option_name_present) %}
-{%       set clusters = [{'cluster_id': entry.options.cluster_id}] if option_cluster_present else [{'cluster_name': entry.options.cluster_name}] %}
+{%     set entry_options = entry.get('options') or {} %}
+{%     set shared_options = cfg.get('options') or {} %}
+{%     set scoped_host = entry_options.get('cluster_id', shared_options.get('cluster_id')) is not none
+                        or 'cluster_name' in entry_options or shared_options.get('cluster_name') is not none %}
+{%     if not clusters and scoped_host %}
+{%       set clusters = [{}] %}
 {%     endif %}
 {%     for cluster in clusters %}
 {%       set options = dict(entry.get('options') or {}) %}
@@ -91,7 +93,7 @@ notify-vcf-upgrade-{{ slug }}-gate:
 {%       if 'cluster_name' in cluster %}{% set _ = options.update({'cluster_name': cluster.cluster_name}) %}{% endif %}
 {%       if 'personality_id' in cluster %}{% set _ = options.update({'personality_id': cluster.personality_id}) %}{% endif %}
 {%       if 'personality_name' in cluster %}{% set _ = options.update({'personality_name': cluster.personality_name}) %}{% endif %}
-{%       if 'cluster_id' not in options and 'cluster_name' not in options %}{% set _ = options.update({'cluster_name': none}) %}{% endif %}
+{%       if entry.get('clusters') and 'cluster_id' not in options and 'cluster_name' not in options %}{% set _ = options.update({'cluster_name': none}) %}{% endif %}
 {%       set cluster_id = options.get('cluster_id') %}
 {%       set cluster_label = cluster_id if cluster_id is not none else options.get('cluster_name') %}
 {%       set suffix = cluster_id if cluster_id is not none else 'named-' ~ (entries | length + 1) %}

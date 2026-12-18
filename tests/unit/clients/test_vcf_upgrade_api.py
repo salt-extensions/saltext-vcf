@@ -1,7 +1,6 @@
 """SDDC Manager version selection and per-version upgrade API behaviour."""
 
 from contextlib import nullcontext
-from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
@@ -123,12 +122,8 @@ DATAPATH = {"nsx_datapath_appliance_upgrade": True}
         (
             (9, 1),
             "NSX_T_MANAGER",
-            DATAPATH,
-            {
-                "nsxtUpgradeOptions": dict(
-                    UPGRADE_OPTIONS_91["NSX_T_MANAGER"], isDatapathApplianceUpgrade=True
-                )
-            },
+            dict(DATAPATH, nsx_mp_upgrade=False),
+            {"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_EDGE"]},
         ),
         (
             (9, 0),
@@ -161,6 +156,34 @@ def test_nsx_payload_for_each_version(provider, version, component, options, exp
         "domain-1", "bundle-1", "9.0.0-123", component, **options
     )
     assert payload["nsxtUpgradeUserInputSpecs"] == [dict(expected, nsxtId="nsx.test")]
+
+
+@pytest.mark.parametrize(
+    "version, flags", [((9, 0), UPGRADE_OPTIONS_90), ((9, 1), UPGRADE_OPTIONS_91)]
+)
+def test_nsx_edge_scope_is_sent_and_recovers_only_the_selected_cluster(provider, version, flags):
+    provider.manager_version = Mock(return_value=version)
+    provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
+    options = {"cluster_id": "nsx.test:edge-a"}
+    payload = provider.build_upgrade_payload(
+        "domain-1", "bundle-1", "9.0.0-123", "NSX_EDGE", **options
+    )
+    nsx = payload["nsxtUpgradeUserInputSpecs"][0]
+    assert nsx["nsxtUpgradeOptions"] == flags["NSX_EDGE"]
+    assert nsx["nsxtEdgeClusterUpgradeSpecs"] == [{"edgeClusterId": "nsx.test:edge-a"}]
+    returned = {
+        **nsx,
+        "nsxtEdgeClusterUpgradeSpecs": [
+            {"edgeClusterId": "nsx.test:edge-a", "edgeParallelUpgrade": False}
+        ],
+    }
+    detail = {"id": "edge-upgrade", "nsxtUpgradeUserInputSpec": returned}
+    provider.validate_recovered_options(detail, payload)
+    assert provider.api.nsx_phase_matches("edge-upgrade", returned, "NSX_EDGE", options)
+    assert not provider.api.nsx_phase_matches(
+        "edge-upgrade", returned, "NSX_EDGE", {"cluster_id": "nsx.test:edge-b"}
+    )
+    assert not provider.api.nsx_phase_matches("edge-upgrade", returned, "NSX_EDGE", {})
 
 
 @pytest.mark.parametrize("version, error", [((9, 0), True), ((9, 1), False)])
@@ -248,19 +271,36 @@ def test_90_nsx_recovery_rejects_91_options(component):
         versions.UpgradeApi90().nsx_phase_matches("u", nsx, component, {})
 
 
-EDGE_90 = _nsx_detail(component="NSX_EDGE")["nsxtUpgradeUserInputSpec"]
-SELECTED_EDGE_90 = dict(EDGE_90, nsxtEdgeClusterUpgradeSpecs=[{"edgeClusterId": "edge-1"}])
-
-
 @pytest.mark.parametrize(
-    "nsx, completed_on",
+    "version, component, options, groups",
     [
-        (EDGE_90, {versions.UpgradeApi90}),
-        (SELECTED_EDGE_90, set()),
-        ({"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_EDGE"]}, {versions.UpgradeApi91}),
-        ({"nsxtUpgradeOptions": UPGRADE_OPTIONS_91["NSX_T_MANAGER"]}, set()),
+        (
+            (9, 0),
+            "NSX_T_MANAGER",
+            {},
+            ("nsxtManagerCluster", "nsxtHostClusters", "nsxtEdgeClusters"),
+        ),
+        (
+            (9, 0),
+            "NSX_T_MANAGER",
+            {"nsx_datapath_appliance_upgrade": True},
+            ("nsxtManagerCluster", "nsxtHostClusters", "nsxtEdgeClusters"),
+        ),
+        ((9, 0), "NSX_EDGE", {}, ("nsxtEdgeClusters",)),
+        ((9, 1), "NSX_T_MANAGER", {}, ("nsxtManagerCluster",)),
+        ((9, 1), "NSX_T_MANAGER", {"nsx_edge_only_upgrade": True}, ("nsxtEdgeClusters",)),
+        ((9, 1), "NSX_EDGE", {}, ("nsxtEdgeClusters", "nsxtFinalize")),
     ],
 )
-@pytest.mark.parametrize("cls", [versions.UpgradeApi90, versions.UpgradeApi91])
-def test_edge_upgrade_completed_reads_only_its_own_version_options(cls, nsx, completed_on):
-    assert cls().edge_upgrade_completed(deepcopy(nsx)) is (cls in completed_on)
+def test_requested_nsx_resource_groups(version, component, options, groups):
+    assert versions.for_version(version).nsx_resources(component, options) == groups
+
+
+def test_91_rejects_combined_phases_before_skipping_or_submitting(provider):
+    provider.manager_version = Mock(return_value=(9, 1))
+    provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
+    with pytest.raises(ERROR, match="cannot both be enabled"):
+        provider.build_upgrade_payload("d", "b", "9.1.0-123", "NSX_T_MANAGER", **DATAPATH)
+    with pytest.raises(ERROR, match="cannot both be enabled"):
+        provider.assess_upgrade("NSX_T_MANAGER", "d", {"id": "b"}, DATAPATH)
+    provider.client.post.assert_not_called()

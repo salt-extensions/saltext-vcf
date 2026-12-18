@@ -195,6 +195,33 @@ def get_domain_release(domain_id=None, *, domain_name=None, **kwargs):
     return provider.domain_release(domain_id)
 
 
+def reconcile_configuration(
+    domain_id=None, *, domain_name=None, dry_run=False, timeout=None, poll_interval=None, **kwargs
+):
+    """Apply all applicable SDDC Manager configuration upgrades for a domain."""
+    cfg = _u()
+    life = cfg.get("lifecycle") or {}
+    orch = _orch(**kwargs)
+    dry_run = boolean(dry_run)
+    with orch.manager_lock(read_only=dry_run):
+        domain_id = orch.provider.resolve_domain_id(**_domain_selector(cfg, domain_id, domain_name))
+        data = orch.provider.reconcile_configuration(
+            domain_id,
+            dry_run=dry_run,
+            timeout=life.get("precheck_timeout_seconds", 7200) if timeout is None else timeout,
+            interval=(
+                life.get("poll_interval_seconds", 60) if poll_interval is None else poll_interval
+            ),
+        )
+        if not data["changed"]:
+            comment = f"No applicable configuration upgrades for domain {domain_id}"
+        elif dry_run:
+            comment = f"Would reconcile configuration upgrades for domain {domain_id}"
+        else:
+            comment = f"Configuration upgrades reconciled for domain {domain_id}"
+        return orch.result(data["changed"], comment, **data)
+
+
 def prepare_domain_release(
     target_release=None,
     domain_id=None,
@@ -502,8 +529,8 @@ def run(
     prechecks; never starts the upgrade), ``upgrade`` (execute and wait) or ``report``
     (post-upgrade verification). Each step discovers progress from SDDC Manager.
 
-    With ``skip_inapplicable``, skip a component that is absent from the domain
-    or is already at the target. An applicable component requires a matching PATCH bundle.
+    SDDC Manager determines whether the requested upgrade is complete. Enable
+    ``skip_inapplicable`` to skip absent components. Deployed components require a matching PATCH bundle.
 
     CLI Example:
 

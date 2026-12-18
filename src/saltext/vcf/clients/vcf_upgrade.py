@@ -9,6 +9,7 @@ from datetime import timezone
 from urllib.parse import urlsplit
 
 from saltext.vcf.clients import vcf_upgrade_api
+from saltext.vcf.clients.vcf_upgrade_applicability import assess
 from saltext.vcf.utils.vcf_upgrade_transport import TRANSIENT_HTTP
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -18,6 +19,8 @@ from saltext.vcf.utils.vcf_upgrade_transport import boolean
 from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 
 DEPOT_SYNC_PATH = "/v1/system/settings/depot/depot-sync-info"
+CONFIG_DRIFTS_PATH = "/v1/config-drifts"
+CONFIG_RECONCILIATIONS_PATH = "/v1/config-drift-reconciliations"
 ACTIVE_DEPOT_SYNC = {"SYNC_IN_PROGRESS", "RUNNING", "PENDING", "STARTED", "SYNCING"}
 UNSUPPORTED_CATALOG_HTTP = {404, 501}
 TRANSIENT_RELEASE_SAVE_HTTP = {408, 500, 502, 503, 504}
@@ -514,6 +517,31 @@ class VcfUpgradeProvider:
     def domain_release(self, domain_id):
         return self.client.get(f"/v1/releases/domains/{_id(domain_id, 'domain_id')}")
 
+    def reconcile_configuration(self, domain_id, *, dry_run=False, timeout=7200, interval=60):
+        """Apply all applicable domain configuration upgrades and wait for the task."""
+        domain_id = _id(domain_id, "domain_id")
+        poll_settings(timeout, interval)
+        scope = {"resourceId": domain_id}
+        pending = self.client.elements(CONFIG_DRIFTS_PATH, scope)
+        result = {
+            "changed": bool(pending),
+            "domainId": domain_id,
+            "configurationIds": [_id(item.get("id"), "config_id") for item in pending],
+        }
+        if dry_run or not pending:
+            return result
+
+        task = self.client.post(
+            CONFIG_RECONCILIATIONS_PATH,
+            {"reconciliationForResources": [{**scope, "applyAll": True}]},
+            expected=(202,),
+        )
+        task_id = _id(task.get("id"), "task_id")
+        self.client.wait_task(
+            task_id, timeout=timeout, interval=interval, collection=CONFIG_RECONCILIATIONS_PATH
+        )
+        return {**result, "taskId": task_id}
+
     def _release_scope(self, domain_id):
         domain = self.client.get(f"/v1/domains/{domain_id}")
         if domain.get("id") != domain_id:
@@ -613,48 +641,8 @@ class VcfUpgradeProvider:
             "validationId": validation_id,
         }
 
-    def ensure_bundle_applicable(self, domain_id, bundle_id, component_type):
-        """Require server applicability immediately before creating a new upgrade."""
-        rows = self.client.elements("/v1/system/upgradables")
-        scoped = [
-            row
-            for row in rows
-            if (row.get("resource") or {}).get("resourceId") == domain_id
-            and (row.get("resource") or {}).get("type") == "DOMAIN"
-        ]
-        expected = _api_component(component_type)
-        if component_type == "NSX_EDGE":
-            expected = "NSX_T_DATAPLANE"
-        for row in scoped:
-            if row.get("bundleId") != bundle_id or row.get("status") != "AVAILABLE":
-                continue
-            types = {c.get("type") for c in row.get("softwareComponents") or []}
-            # Older NSX APIs do not distinguish management and dataplane phases.
-            if types & {"NSX_T_MANAGER", "NSX_T_DATAPLANE"} and expected not in types:
-                continue
-            return
-        release = self.domain_release(domain_id).get("targetVersion")
-        available = (
-            ", ".join(f"{row.get('bundleId') or 'no bundle'}:{row.get('status')}" for row in scoped)
-            or "none"
-        )
-        errors = sorted(
-            {
-                error["errorCode"]
-                for row in scoped
-                for error in row.get("errors") or []
-                if error.get("errorCode")
-            }
-        )
-        preparation = (
-            "Prepare target_release with vcf-upgrade.domain-release first. " if not release else ""
-        )
-        raise CommandExecutionError(
-            f"Bundle {bundle_id} is not AVAILABLE for domain {domain_id}; "
-            f"saved target release={release or 'unset'}; domain upgrades={available}. "
-            f"blocking errors={errors}. "
-            f"{preparation}Review SDDC Manager upgrade prerequisites and blocking errors."
-        )
+    def assess_upgrade(self, component, domain, bundle, options):
+        return assess(self, component, domain, bundle, options)
 
     def plan(
         self,
@@ -680,51 +668,14 @@ class VcfUpgradeProvider:
             "resourceId": resource,
         }
 
-    def _completed_edge_upgrade(self, domain_id, bundle_id):
-        upgrades = self.client.elements(
-            "/v1/upgrades", {"domainId": domain_id, "bundleId": bundle_id}
-        )
-        for upgrade in upgrades:
-            upgrade_id = upgrade.get("id")
-            if not upgrade_id:
-                continue
-            if upgrade.get("bundleId") not in (None, bundle_id):
-                continue
-            status = upgrade.get("status")
-            if status is not None and status not in SUCCESS_UPGRADE:
-                continue
-            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
-            if not all(
-                (
-                    upgrade.get("bundleId"),
-                    upgrade.get("status"),
-                    upgrade.get("resourceUpgradeSpecs"),
-                    nsx.get("nsxtUpgradeOptions"),
-                )
-            ):
-                upgrade = self.upgrade_status(upgrade_id)
-            if upgrade.get("bundleId") != bundle_id or upgrade.get("status") not in SUCCESS_UPGRADE:
-                continue
-            if upgrade.get("resourceType") not in (None, "DOMAIN"):
-                continue
-            resources = upgrade.get("resourceUpgradeSpecs") or []
-            # The list is already filtered by domain. Check the explicit scope when present.
-            if resources and not any(
-                spec.get("resourceId") == domain_id
-                and (spec.get("type") or upgrade.get("resourceType")) in (None, "DOMAIN")
-                for spec in resources
-            ):
-                continue
-            if self.api.edge_upgrade_completed(upgrade.get("nsxtUpgradeUserInputSpec") or {}):
-                return upgrade_id
-        return None
-
     def component_absence_reason(self, component_type, domain_id, cluster_id=None):
         """Return the inventory reason an upgrade component is absent, if any."""
         ctype = _component(component_type)
-        if ctype == "SDDC_MANAGER":
+        if ctype in {"SDDC_MANAGER", "HOST"}:
             return None
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        if not domain or domain.get("id", domain_id) != domain_id:
+            raise CommandExecutionError(f"Cannot verify selected domain {domain_id}")
         if ctype == "HCX" and not domain.get("hcxManagers"):
             return "HCX is not deployed in the domain"
         if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
@@ -733,56 +684,32 @@ class VcfUpgradeProvider:
             return "NSX is not deployed in the domain"
         if ctype == "VCENTER" and not domain.get("vcenters"):
             return "the domain has no vCenter"
-        if ctype == "HOST":
-            try:
-                cluster = self.client.get(f"/v1/clusters/{_id(cluster_id, 'cluster_id')}")
-            except SddcHttpError as exc:
-                if exc.status_code == 404:
-                    return f"cluster {cluster_id} does not exist"
-                raise
-            if (cluster.get("domain") or {}).get("id") != domain_id:
-                return f"cluster {cluster_id} is not in the domain"
         return None
-
-    def inapplicable_reason(
-        self,
-        component_type,
-        domain_id,
-        target_version,
-        cluster_id=None,
-        *,
-        bundle_id=None,
-    ):
-        """Return why the component is absent or already at the bundle's target."""
-        ctype = _component(component_type)
-        reason = self.component_absence_reason(ctype, domain_id, cluster_id)
-        if reason or ctype == "HCX":
-            return reason
-        if not bundle_id:
-            bundle = self.find_bundle(ctype, target_version, image_type="PATCH")
-            if not bundle:
-                return None
-            bundle_id = bundle["id"]
-        if ctype == "NSX_EDGE":
-            upgrade_id = self._completed_edge_upgrade(domain_id, bundle_id)
-            if upgrade_id:
-                return f"NSX datapath upgrade {upgrade_id} already completed for {target_version}"
-            return None
-        try:
-            health = self.validate_post_upgrade(
-                domain_id,
-                ctype,
-                target_version,
-                bundle_id=bundle_id,
-                cluster_id=cluster_id,
-            )
-        except CommandExecutionError:
-            return None
-        return f"already at {health.get('expectedVersion')}" if health.get("healthy") else None
 
     def _nsxt_fqdn(self, domain_id):
         d = self.client.get(f"/v1/domains/{domain_id}")
         return (d.get("nsxtCluster") or {}).get("vipFqdn")
+
+    def resolve_edge_cluster(self, domain_id, *, cluster_id=None, cluster_name=None):
+        """Look up one Edge in the domain's LCM inventory, even after its bundle completes."""
+        domain_id = _id(domain_id, "domain_id")
+        if cluster_id is not None:
+            field, target = "id", _id(cluster_id, "cluster_id")
+        else:
+            if not isinstance(cluster_name, str) or not cluster_name.strip():
+                raise CommandExecutionError("A nonempty cluster_name is required")
+            field, target = "name", cluster_name
+        data = self.client.get(f"/v1/upgradables/domains/{domain_id}/nsxt")
+        rows = data.get("nsxtEdgeClusters")
+        if data.get("domainId") not in (None, domain_id) or not isinstance(rows, list):
+            raise CommandExecutionError(f"Cannot verify NSX Edge inventory for domain {domain_id}")
+        matches = [row for row in rows if row.get(field) == target]
+        if len(matches) != 1:
+            raise CommandExecutionError(
+                f"Expected one NSX Edge cluster {target!r} in domain {domain_id}"
+            )
+        _id(matches[0].get("id"), "cluster_id")
+        return matches[0]
 
     def build_upgrade_payload(  # pylint: disable=too-many-locals
         self,
@@ -940,6 +867,10 @@ class VcfUpgradeProvider:
                     edge_parallel=boolean(nsx_edge_clusters_upgrade_parallel),
                 )
             ]
+            if nsx_edge and cluster_id is not None:
+                payload["nsxtUpgradeUserInputSpecs"][0]["nsxtEdgeClusterUpgradeSpecs"] = [
+                    {"edgeClusterId": _id(cluster_id, "cluster_id")}
+                ]
         elif component_type == "VCENTER":
             # When omitted, SDDC Manager selects the mechanism for the versions.
             v = {"resourceId": domain_id}
@@ -986,8 +917,17 @@ class VcfUpgradeProvider:
                 required=True,
                 future=True,
             )
-        if _api_component(component_type) != "SDDC_MANAGER":
-            self.ensure_bundle_applicable(domain_id, bundle_id, component_type)
+        assessment = self.assess_upgrade(
+            component_type, domain_id, {"id": bundle_id, "downloadStatus": "SUCCESSFUL"}, options
+        )
+        if assessment.status == "COMPLETED":
+            return {
+                "changed": False,
+                "status": "COMPLETED",
+                "skipped": True,
+                "source": assessment.source,
+            }
+        assessment.check(component_type, domain_id, bundle_id, direct=not draft_mode)
         resp = self.client.post("/v1/upgrades", payload)
         task_id = resp.get("id")
         upgrade_id = None
@@ -1145,6 +1085,10 @@ class VcfUpgradeProvider:
                 continue
             if len(resources) != 1:
                 raise CommandExecutionError(f"Upgrade {uid} includes additional resources")
+            if component_type in {"NSX_T_MANAGER", "NSX_EDGE"}:
+                nsx = detail.get("nsxtUpgradeUserInputSpec") or {}
+                if not self.api.nsx_phase_matches(uid, nsx, component_type, options):
+                    continue
             if detail.get("status") in REPLACEABLE_UPGRADE_FAILURES:
                 task_id = _id(detail.get("taskId") or uid, "task_id")
                 task = self.client.get(f"/v1/tasks/{task_id}")
@@ -1159,20 +1103,44 @@ class VcfUpgradeProvider:
                 if not task["isRetryable"]:
                     continue
                 detail = dict(detail, _retryable_task_id=task_id)
-            if component_type == "HOST" and options.get("personality_id"):
+            if (
+                component_type == "HOST"
+                and options.get("personality_id")
+                and detail.get("status") not in SUCCESS_UPGRADE
+            ):
                 personality_id = (resources[0].get("personalitySpec") or {}).get("personalityId")
                 if personality_id != options["personality_id"]:
                     raise CommandExecutionError(
                         f"Upgrade {uid} has a different or unknown HOST personality"
                     )
-            if component_type in {"NSX_T_MANAGER", "NSX_EDGE"}:
-                nsx = detail.get("nsxtUpgradeUserInputSpec") or {}
-                if not self.api.nsx_phase_matches(uid, nsx, component_type, options):
-                    continue
             matches[uid] = dict(detail, id=uid)
+        unfinished = {
+            uid: detail
+            for uid, detail in matches.items()
+            if detail["status"] not in SUCCESS_UPGRADE
+        }
+        if unfinished:
+            matches = unfinished
+        elif len(matches) > 1:
+            if not all(
+                isinstance(item.get("endTime"), int) and item["endTime"] > 0
+                for item in matches.values()
+            ):
+                raise CommandExecutionError(
+                    f"Multiple matching upgrades without completion times: {sorted(matches)}"
+                )
+            latest = max(item["endTime"] for item in matches.values())
+            matches = {uid: item for uid, item in matches.items() if item["endTime"] == latest}
         if len(matches) > 1:
             raise CommandExecutionError(f"Multiple matching upgrades: {sorted(matches)}")
-        return next(iter(matches.values()), None)
+        match = next(iter(matches.values()), None)
+        if match and component_type == "HOST" and options.get("personality_id"):
+            resource = match["resourceUpgradeSpecs"][0]
+            if (resource.get("personalitySpec") or {}).get("personalityId") != options[
+                "personality_id"
+            ]:
+                return None
+        return match
 
     @staticmethod
     def validate_recovered_options(upgrade, payload):
@@ -1182,6 +1150,11 @@ class VcfUpgradeProvider:
             if isinstance(expected, dict):
                 for field, value in expected.items():
                     confirm((actual or {}).get(field), value, f"{path}.{field}")
+            elif path == "NSX options.nsxtEdgeClusterUpgradeSpecs":
+                if not isinstance(actual, list) or len(actual) != len(expected):
+                    raise CommandExecutionError(f"Cannot confirm {path} for upgrade {upgrade['id']}")
+                for actual_entry, expected_entry in zip(actual, expected):
+                    confirm(actual_entry, expected_entry, path + "[]")
             elif actual != expected:
                 raise CommandExecutionError(f"Cannot confirm {path} for upgrade {upgrade['id']}")
 
@@ -1595,6 +1568,7 @@ class VcfUpgradeProvider:
         upgrade: SDDC Manager's NSX cluster version is the system version, which NSX moves only at
         its final ``FINALIZE_UPGRADE`` step.
         """
+        edge_cluster_id = cluster_id if _component(component_type) == "NSX_EDGE" else None
         component_type = _api_component(component_type)
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
         expected = (
@@ -1612,6 +1586,8 @@ class VcfUpgradeProvider:
             # No SDDC Manager inventory endpoint is known for HCX: check only domain health.
             items = [domain]
             check_version = False
+        elif edge_cluster_id is not None:
+            items = [self.resolve_edge_cluster(domain_id, cluster_id=edge_cluster_id)]
         elif component_type == "NSX_T_MANAGER":
             rid = _id((domain.get("nsxtCluster") or {}).get("id"), "NSX cluster id")
             items = [self.client.get(f"/v1/nsxt-clusters/{rid}")]
@@ -1635,7 +1611,7 @@ class VcfUpgradeProvider:
         if check_version:
             healthy = healthy and all(v and _version_match(expected, v) for v in versions)
         healthy = healthy and str(domain.get("status", "")).upper() == "ACTIVE"
-        if component_type == "NSX_T_MANAGER":
+        if component_type == "NSX_T_MANAGER" and edge_cluster_id is None:
             # SDDC Manager reports ACTIVE for a healthy NSX cluster; older builds said STABLE.
             healthy = healthy and all(
                 str(x.get("status", "")).upper() in HEALTHY_NSX_CLUSTER for x in items
@@ -1651,6 +1627,7 @@ class VcfUpgradeProvider:
             "componentVersions": versions,
             "expectedVersion": expected,
             "versionChecked": bool(check_version),
+            **({"edgeClusterId": edge_cluster_id} if edge_cluster_id is not None else {}),
         }
 
     def wait_upgrade(self, upgrade_id, timeout=43200, interval=60, tolerate_unreachable=True):

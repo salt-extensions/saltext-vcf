@@ -15,7 +15,14 @@ except ImportError:
 
 
 SUCCESS_TASK = {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}
-FAIL_TASK = {"FAILED", "CANCELLED", "COMPLETED_WITH_FAILURE", "ERROR", "COMPLETED_WITH_WARNING"}
+FAIL_TASK = {
+    "FAILED",
+    "CANCELLED",
+    "COMPLETED_WITH_FAILURE",
+    "ERROR",
+    "COMPLETED_WITH_WARNING",
+    "SKIPPED",
+}
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 
 
@@ -26,7 +33,8 @@ class SddcConnectionError(CommandExecutionError):
 class SddcHttpError(CommandExecutionError):
     """An HTTP failure with a status available to read-only polling policy."""
 
-    def __init__(self, method, path, status_code, detail=None):
+    def __init__(self, method, path, status_code, detail=None, *, error_code=None):
+        self.error_code = error_code
         self.status_code = status_code
         message = f"SDDC Manager API {method} {path} failed: HTTP {status_code}"
         if detail:
@@ -107,14 +115,10 @@ class SddcManagerClient:
         self._token = token
         return token
 
-    def _error_detail(self, path, response):
+    def _error_detail(self, path, response, data):
         """SDDC Manager's own error text; only whitelisted fields, never the request body."""
         if path.startswith("/v1/tokens"):
             return None
-        try:
-            data = response.json()
-        except ValueError:
-            data = None
         if isinstance(data, dict):
             parts = [data.get("errorCode"), data.get("message"), data.get("remediationMessage")]
             for cause in data.get("causes") or []:
@@ -166,8 +170,16 @@ class SddcManagerClient:
             if response.status_code == 401 and auth and attempt == 0:
                 continue
             if response.status_code not in expected:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
                 raise SddcHttpError(
-                    method, path, response.status_code, self._error_detail(path, response)
+                    method,
+                    path,
+                    response.status_code,
+                    self._error_detail(path, response, error),
+                    error_code=error.get("errorCode") if isinstance(error, dict) else None,
                 )
             if not response.text.strip():
                 return {}
@@ -223,13 +235,13 @@ class SddcManagerClient:
             requested_page = page + 1
             params = {**params, "pageNumber": requested_page}
 
-    def get_task(self, task_id):
-        return self.get(f"/v1/tasks/{task_id}")
+    def get_task(self, task_id, *, collection="/v1/tasks"):
+        return self.get(f"{collection}/{task_id}")
 
-    def wait_task(self, task_id, timeout=3600, interval=30):
+    def wait_task(self, task_id, timeout=3600, interval=30, *, collection="/v1/tasks"):
         deadline, interval = poll_settings(timeout, interval)
         while time.monotonic() < deadline:
-            last = self.get_task(task_id)
+            last = self.get_task(task_id, collection=collection)
             status = str(last.get("status", "UNKNOWN")).upper()
             if status in SUCCESS_TASK:
                 return last

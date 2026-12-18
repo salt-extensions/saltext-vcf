@@ -27,6 +27,7 @@ UPGRADE_FUNCTIONS = (
     "component_reported",
     "host_image_imported",
     "host_clusters_upgraded",
+    "configuration_reconciled",
 )
 
 
@@ -181,6 +182,18 @@ def test_shared_personality_option_skips_image_import(formula):
     assert set(host_stages(chunks)) == HOST_STAGES
 
 
+@pytest.mark.parametrize("ctype,slug", [("HOST", "host"), ("NSX_EDGE", "nsx-edge")])
+def test_shared_cluster_selector_keeps_component_scoped(formula, ctype, slug):
+    _, _, chunks = formula(
+        f"vcf-upgrade.{slug}",
+        [component(ctype)],
+        options={"cluster_name": "target-cluster"},
+    )
+    stages = host_stages(chunks)
+    assert "component_upgraded" in stages
+    assert "host_clusters_upgraded" not in stages
+
+
 @pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
 def test_standalone_components_require_preparation_before_all_work(formula, ctype, slug):
     engine, high, _ = formula(f"vcf-upgrade.{slug}", [component(ctype)])
@@ -259,6 +272,8 @@ def test_full_workflow_prepares_once_before_all_components(formula, sequence):
                 f"vcf-upgrade-{slug}-{step}"
                 for step in ("validate", "precheck", "upgrade", "report")
             )
+    if "HOST" in selected:
+        expected.append("vcf-upgrade-configuration")
     assert called == expected
     assert all(result[state_id]["result"] is True for state_id in expected)
 
@@ -277,6 +292,8 @@ def test_single_component_pillar_runs_only_selected_component(formula, ctype, sl
     called, result = execute(engine, high)
     if ctype == "HOST":
         expected = ["vcf-upgrade-host-domain-1-upgrade"]
+        if not standalone:
+            expected.append("vcf-upgrade-configuration")
         upgrade_function = "host_clusters_upgraded"
     else:
         expected = [
@@ -311,6 +328,21 @@ def test_single_host_pillar_passes_selectors_and_scheduled_execution(formula):
     assert upgrade["scheduled_timestamp"] == scheduled_timestamp
 
 
+def test_single_edge_pillar_passes_the_edge_scope_to_each_stage(formula):
+    _, _, chunks = formula(
+        "vcf-upgrade.nsx-edge",
+        component_type="NSX_EDGE",
+        target_version="9.1.0-123",
+        options={"cluster_name": "Edge: workload #2"},
+        schedule_for_later=False,
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(
+        stage["options"] == {"cluster_name": "Edge: workload #2"} for stage in stages.values()
+    )
+
+
 def test_full_workflow_without_enabled_components_does_not_prepare_release(formula):
     engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component("SDDC_MANAGER", enabled=False)])
     called, result = execute(engine, high)
@@ -335,6 +367,13 @@ def test_sddc_manager_failure_blocks_later_components(formula):
     assert called[0] == RELEASE_ID
     assert result[RELEASE_ID]["result"] is True
     assert all(name.startswith("vcf-upgrade-sddc-manager-") for name in called[1:])
+
+
+def test_host_failure_blocks_domain_configuration(formula):
+    engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component("HOST")])
+    called, result = execute(engine, high, fail="vcf-upgrade-host-domain-1-upgrade")
+    assert "vcf-upgrade-configuration" not in called
+    assert result["vcf-upgrade-configuration"]["result"] is False
 
 
 def test_unchanged_preparation_allows_component_execution(formula):
