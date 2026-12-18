@@ -356,7 +356,6 @@ class VcfUpgradeOrchestrator:
                 if stage == "precheck":
                     return dict(result, status="PRECHECK_COMPLETED")
                 task_id = remote["_retryable_task_id"]
-                self.provider.ensure_resource_idle(options.get("cluster_id") or plan["domainId"])
                 try:
                     self.provider.retry_upgrade(task_id)
                 except (SddcConnectionError, SddcHttpError) as exc:
@@ -409,7 +408,6 @@ class VcfUpgradeOrchestrator:
             )
             if recovered:
                 return self._component(spec, plan, recovered, life, stage, create_only)
-            self.provider.ensure_resource_idle(options.get("cluster_id") or plan["domainId"])
             try:
                 created = self.provider.create_upgrade(
                     domain_id=plan["domainId"],

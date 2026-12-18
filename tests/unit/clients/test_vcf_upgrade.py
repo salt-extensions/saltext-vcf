@@ -891,7 +891,6 @@ def workflow(provider, tmp_path):
     provider.validate_recovered_options = Mock()
     provider.active_bundle = Mock(return_value=None)
     provider.find_precheck = Mock(return_value=None)
-    provider.ensure_resource_idle = Mock()
     provider.find_personality = Mock(return_value=None)
     orch = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
     return orch, provider
@@ -1715,7 +1714,6 @@ def test_packaged_host_image_uses_bundle_and_imports_committed_image(
         )
     )
     vc_get.side_effect = list(vc_get.side_effect) + [{"version": "older"}, []]
-    provider.ensure_resource_idle = Mock()
     provider.personality_upload_task = Mock(return_value=None)
     vc_post = Mock(side_effect=["draft-1", {"value": "vc-task"}])
     vc_put = Mock()
@@ -2128,13 +2126,6 @@ def test_read_only_runs_do_not_write_or_submit(workflow, tmp_path, read_only):
     _run_sequence(orch, ["SDDC_MANAGER"], "9.1.0-123", **read_only)
     assert not list(tmp_path.iterdir())
     obj.create_upgrade.assert_not_called()
-
-
-def test_overlapping_resource_task_prevents_submission(provider):
-    provider.client.elements.return_value = [{"id": "task-1", "status": "IN_PROGRESS"}]
-    with pytest.raises(ERROR, match="task-1"):
-        provider.ensure_resource_idle("domain-1")
-    provider.client.elements.assert_called_once_with("/v1/tasks", {"resourceId": "domain-1"})
 
 
 def test_state_test_mode_reports_none_and_does_not_monitor(monkeypatch):
@@ -3144,7 +3135,6 @@ def test_lost_retry_reply_resumes_the_running_upgrade(workflow):
     result = _stage(orch, "VCENTER", "upgrade")
     assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
     provider.client.patch.assert_called_once_with("/v1/tasks/old", {})
-    provider.ensure_resource_idle.assert_called_once_with("domain-1")
     provider.create_upgrade.assert_not_called()
 
 

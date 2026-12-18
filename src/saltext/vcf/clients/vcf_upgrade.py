@@ -38,7 +38,6 @@ FAIL_UPGRADE = {
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
 ACTIVE_BUNDLE_DOWNLOAD = {"IN_PROGRESS", "SCHEDULED"}
 DRAFT_CREATION_IN_PROGRESS = {"PENDING", "IN_PROGRESS", "INPROGRESS", "QUEUED"}
-TERMINAL_RESOURCE_TASK = SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED"}
 ACTIVE_PERSONALITY_UPLOAD = {"IN_PROGRESS", "PENDING", "QUEUED"}
 SUCCESS_PRECHECK = SUCCESS_UPGRADE | {"COMPLETED"}
 FAIL_PRECHECK = FAIL_UPGRADE | {"TIMED_OUT"}
@@ -1071,17 +1070,6 @@ class VcfUpgradeProvider:
         """Read the manager version for each use: an upgrade can change it during a run."""
         return vcf_upgrade_api.for_version(self.manager_version())
 
-    def ensure_resource_idle(self, resource_id):
-        """Reject overlapping submissions while SDDC Manager reports work on the resource."""
-        for task in self.client.elements(
-            "/v1/tasks", {"resourceId": _id(resource_id, "resource_id")}
-        ):
-            status = str(task.get("status") or "").upper().replace(" ", "_")
-            if status not in TERMINAL_RESOURCE_TASK:
-                raise CommandExecutionError(
-                    f"Resource {resource_id} has unresolved task {task.get('id')}: {status}"
-                )
-
     def active_bundle(self, domain_id, component_type, options):
         """Resolve an unfinished upgrade before choosing a newer catalog build."""
         rows = self.client.elements("/v1/upgrades", {"domainId": domain_id})
@@ -1315,7 +1303,6 @@ class VcfUpgradeProvider:
         path = "/v1/personalities"
         task = self.personality_upload_task(image_name)
         if not task:
-            self.ensure_resource_idle(cluster_id)
             task = self.client.post(
                 path,
                 {
