@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -1717,7 +1718,6 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
 
 
 def test_native_port_does_not_import_standalone_package():
-    from pathlib import Path
 
     package = Path(api.__file__).parents[1]
     for relative in [
@@ -1819,7 +1819,6 @@ def test_nullable_checkpoint_uses_salt_cachedir(monkeypatch):
 
 
 def test_completed_dry_run_is_unchanged_and_does_not_write(workflow):
-    from pathlib import Path
 
     orch, obj = workflow
     orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
@@ -1938,12 +1937,12 @@ def test_depot_target_checkpoint_is_reused_between_stages(monkeypatch, tmp_path,
     expected = tmp_path / "manager.test-SDDC_MANAGER-9.1.0-123.json"
 
     result = execution.run(stage="precheck")
-    assert result["data"]["checkpointFile"] == str(expected)
+    assert Path(result["data"]["checkpointFile"]) == expected
     assert expected.is_file()
 
     provider.latest_bundle.return_value = bundle(version="9.1.0-456")
-    assert execution.run(stage="upgrade")["data"]["checkpointFile"] == str(expected)
-    assert execution.run(stage="report")["data"]["checkpointFile"] == str(expected)
+    assert Path(execution.run(stage="upgrade")["data"]["checkpointFile"]) == expected
+    assert Path(execution.run(stage="report")["data"]["checkpointFile"]) == expected
     provider.latest_bundle.assert_called_once_with("SDDC_MANAGER")
     provider.create_upgrade.assert_called_once()
     assert sorted(tmp_path.glob("*.json")) == [expected]
@@ -1958,7 +1957,7 @@ def test_run_sequence_checkpoint_uses_depot_target(monkeypatch, tmp_path, workfl
     monkeypatch.setattr(execution, "_provider", lambda **kwargs: provider)
 
     expected = tmp_path / "manager.test-SDDC_MANAGER_HCX-9.1.0-123.json"
-    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
-    assert execution.run_sequence()["data"]["checkpointFile"] == str(expected)
+    assert Path(execution.run_sequence()["data"]["checkpointFile"]) == expected
+    assert Path(execution.run_sequence()["data"]["checkpointFile"]) == expected
     assert provider.latest_bundle.call_count == 2
     assert sorted(tmp_path.glob("*.json")) == [expected]
