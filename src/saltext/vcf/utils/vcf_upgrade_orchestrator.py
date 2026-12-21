@@ -5,7 +5,6 @@ loses the submission result, recovery stops for reconciliation rather than
 risking a duplicate upgrade. Only a confirmed remote ID permits automatic resume.
 """
 
-import fcntl
 import hashlib
 import inspect
 import json
@@ -23,6 +22,16 @@ from uuid import uuid4
 
 from saltext.vcf.clients.vcf_upgrade import FAIL_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; msvcrt provides the file lock.
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX has no msvcrt.
+    msvcrt = None
+
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
@@ -120,6 +129,25 @@ class VcfUpgradeOrchestrator:
             )
         return next(iter(matches), None)
 
+    @staticmethod
+    def _lock_file(stream):
+        """Take a non-blocking exclusive lock; raise ``BlockingIOError`` if it is held."""
+        if fcntl:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError from exc
+
+    @staticmethod
+    def _unlock_file(stream):
+        if fcntl:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+        else:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
     @contextmanager
     def _lock(self, checkpoint_file=None):
         path = Path(checkpoint_file or self.checkpoint_file)
@@ -127,13 +155,13 @@ class VcfUpgradeOrchestrator:
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_file(stream)
             except BlockingIOError:
                 raise CommandExecutionError("Another upgrade uses this checkpoint") from None
             try:
                 yield
             finally:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                self._unlock_file(stream)
 
     def _save(self, state):
         directory = str(Path(self.checkpoint_file).parent)

@@ -115,7 +115,7 @@ a matching upgrade bundle, components absent from the domain and components alre
 the target. A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the
-[formula configuration](../../vcf-infra/vcf-upgrade/README.md#esxi-image-configuration).
+formula configuration (the "ESXi image configuration" section of `vcf-infra/vcf-upgrade/README.md`).
 
 `schedule_for_later` requires a timestamp;
 monitoring remains bounded by `upgrade_timeout_seconds`, so a distant schedule
