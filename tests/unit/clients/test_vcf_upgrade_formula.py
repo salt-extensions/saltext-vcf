@@ -181,6 +181,18 @@ def test_shared_personality_option_skips_image_import(formula):
     assert set(host_stages(chunks)) == HOST_STAGES
 
 
+@pytest.mark.parametrize("ctype,slug", [("HOST", "host"), ("NSX_EDGE", "nsx-edge")])
+def test_shared_cluster_selector_keeps_component_scoped(formula, ctype, slug):
+    _, _, chunks = formula(
+        f"vcf-upgrade.{slug}",
+        [component(ctype)],
+        options={"cluster_name": "target-cluster"},
+    )
+    stages = host_stages(chunks)
+    assert "component_upgraded" in stages
+    assert "host_clusters_upgraded" not in stages
+
+
 @pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
 def test_standalone_components_require_preparation_before_all_work(formula, ctype, slug):
     engine, high, _ = formula(f"vcf-upgrade.{slug}", [component(ctype)])
@@ -309,6 +321,21 @@ def test_single_host_pillar_passes_selectors_and_scheduled_execution(formula):
     upgrade = stages["component_upgraded"]
     assert upgrade["schedule_for_later"] is True
     assert upgrade["scheduled_timestamp"] == scheduled_timestamp
+
+
+def test_single_edge_pillar_passes_the_edge_scope_to_each_stage(formula):
+    _, _, chunks = formula(
+        "vcf-upgrade.nsx-edge",
+        component_type="NSX_EDGE",
+        target_version="9.1.0-123",
+        options={"cluster_name": "Edge: workload #2"},
+        schedule_for_later=False,
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(
+        stage["options"] == {"cluster_name": "Edge: workload #2"} for stage in stages.values()
+    )
 
 
 def test_full_workflow_without_enabled_components_does_not_prepare_release(formula):

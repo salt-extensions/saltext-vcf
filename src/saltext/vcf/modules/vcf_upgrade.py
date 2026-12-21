@@ -224,17 +224,21 @@ def prepare_domain_release(
             domain_id,
             dry_run=dry_run,
             timeout=life.get("precheck_timeout_seconds", 7200) if timeout is None else timeout,
-            interval=life.get("poll_interval_seconds", 60)
-            if poll_interval is None
-            else poll_interval,
+            interval=(
+                life.get("poll_interval_seconds", 60) if poll_interval is None else poll_interval
+            ),
         )
         return orch.result(
             data["changed"],
-            "Domain release would be prepared"
-            if dry_run and data["changed"]
-            else "Domain release prepared"
-            if data["changed"]
-            else "Domain release already selected",
+            (
+                "Domain release would be prepared"
+                if dry_run and data["changed"]
+                else (
+                    "Domain release prepared"
+                    if data["changed"]
+                    else "Domain release already selected"
+                )
+            ),
             **data,
         )
 
@@ -502,8 +506,8 @@ def run(
     prechecks; never starts the upgrade), ``upgrade`` (execute and wait) or ``report``
     (post-upgrade verification). Each step discovers progress from SDDC Manager.
 
-    With ``skip_inapplicable``, skip a component that is absent from the domain
-    or is already at the target. An applicable component requires a matching PATCH bundle.
+    SDDC Manager determines whether the requested upgrade is complete. Enable
+    ``skip_inapplicable`` to skip absent components. Deployed components require a matching PATCH bundle.
 
     CLI Example:
 
@@ -565,8 +569,8 @@ def run_host_clusters(
 
         image_options = layer_options(cfg.get("options"), options)
         use_existing = "personality_id" in image_options or "personality_name" in image_options
-        image_settings = None if use_existing else (
-            {"esx_version": None} if host_image is None else host_image
+        image_settings = (
+            None if use_existing else ({"esx_version": None} if host_image is None else host_image)
         )
         preflight = [
             {
@@ -619,7 +623,9 @@ def run_host_clusters(
                 reason = upgrade["data"]["sequence"][0].get("reason")
                 if reason:
                     skipped.append(f"{cluster_id} ({reason})")
-                results.append({"clusterId": cluster_id, "upgrade": upgrade, "changed": upgrade["changed"]})
+                results.append(
+                    {"clusterId": cluster_id, "upgrade": upgrade, "changed": upgrade["changed"]}
+                )
                 continue
             image = _single(stage="image", **args)
             result = {

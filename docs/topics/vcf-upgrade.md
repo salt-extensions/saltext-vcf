@@ -227,9 +227,8 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-using SDDC Manager inventory. The SLS can skip unconfigured components, components
-absent from the domain, and components already at the target when the target bundle
-is still listed. Validation fails when an applicable component has no matching PATCH
+using SDDC Manager applicability and resource status. The SLS can skip unconfigured
+or absent components and work SDDC Manager confirms is complete for the requested scope. Validation fails when an applicable component has no matching PATCH
 bundle.
 A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
@@ -245,7 +244,11 @@ so a distant schedule can time out locally while the remote upgrade remains sche
 
 Rerun with the same endpoint, domain, target and options. The workflow queries upgrade
 history and check sets before submitting work. It resumes a matching draft or active
-upgrade and verifies completed upgrades against inventory. Inspect the reported remote
+upgrade and verifies completion through current applicability and inventory health.
+For NSX Edge, this uses the selected bundle and Edge cluster scope, plus Edge health.
+During a sequence that upgrades SDDC Manager, later components use its API after
+that upgrade completes. A preview can report their applicability as deferred.
+Inspect the reported remote
 IDs in SDDC Manager if the resource scope, task outcome or matching operation is ambiguous.
 For a terminal failed upgrade, the workflow reads its task: a non-retryable failure is
 history and a new upgrade can be created; a retryable failure is prechecked and retried

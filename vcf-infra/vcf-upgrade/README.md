@@ -21,7 +21,6 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 | 4 | `vcf-upgrade.vcenter` | `VCENTER` |
 | 5 | `vcf-upgrade.host` | `HOST`, one workflow per cluster |
 | 6 | `vcf-upgrade.nsx-edge` | `NSX_EDGE` (after the hosts) |
-
 A component starts only when its prerequisites have succeeded;
 the first failure stops dependent work. Run one component alone with
 `salt-call state.apply vcf-upgrade.vcenter`.
@@ -106,6 +105,7 @@ An unset value means the field is omitted; the server determines its behavior.
 | NSX_T_MANAGER | `nsx_datapath_appliance_upgrade` | `false` | Upgrade datapath appliances. At least one of management plane and datapath must be enabled. |
 | NSX_T_MANAGER | `nsx_edge_only_upgrade` | `false` | Request Edge-only upgrade where the API supports it. |
 | NSX_T_MANAGER | `nsx_host_clusters_upgrade_parallel`, `nsx_edge_clusters_upgrade_parallel` | `false` | Upgrade the respective clusters in parallel. |
+| NSX_EDGE | `cluster_id` or `cluster_name` | unset | Select one Edge cluster by its SDDC Manager LCM resource ID or exact name in the selected domain. The ID takes precedence when both are supplied. |
 | HOST | `cluster_id` or `cluster_name`, `personality_id` or `personality_name` | unset | Select a cluster and an existing personality. IDs take precedence over names supplied at the same level. A selector in a `clusters` item replaces both forms from the entry `options`, and entry options replace both forms from shared options. Without a personality selector the formula prepares and imports an image. |
 | HOST | `parallel_upgrade` | `true` | Request parallel upgrade. |
 | HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms` | `true` | Control the corresponding ESXi upgrade options. |
@@ -131,7 +131,11 @@ SDDC Manager 9.0 accepts `esx_enforce_hcl_validation` and rejects explicit
 Explicit quick-patch modes must be returned by SDDC Manager to resume a draft.
 
 For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
-management-plane, datapath and Edge-only flags.
+management-plane, datapath and Edge-only flags. Pass `options.cluster_name`
+on a Salt target representing one Edge cluster. The workflow resolves the name
+to the LCM resource ID and uses that ID for applicability, draft recovery and
+post-upgrade verification.
+Omit both selectors to upgrade all eligible Edge clusters in the domain.
 
 ## ESXi image configuration
 
@@ -193,13 +197,14 @@ each cluster discovered at runtime.
 Rerun the same state to resume. SDDC Manager supplies the current progress for each component and HOST cluster. The run
 
 - skips a component that is not configured through `sequence` or `component_type`;
-- skips a component that is absent from the domain, including HCX, NSX (`NSX_T_MANAGER`,
-  `NSX_EDGE`), vCenter, or an unknown cluster (`HOST`);
-- skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
-  `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed;
-- skips `NSX_EDGE` when SDDC Manager upgrade history confirms a completed domain-wide NSX
-  datapath upgrade for the selected bundle, even from another minion;
-- resumes an existing upgrade for the same resource and bundle and verifies a finished one.
+- skips HCX, NSX or vCenter when SDDC Manager confirms the component is absent
+- checks current applicability for the selected bundle, NSX phase or ESXi cluster
+- resumes matching active upgrades and verifies completion against current server responses
+
+An invalid cluster selector fails validation. Equal inventory versions and historical
+success alone cannot confirm completion. A deferred validation needs a downloaded
+preview or server-side draft validation. A direct upgrade requires explicit server
+eligibility. Pending prerequisites and unresolved completion are reported to the caller.
 
 For hosts, reruns look up the imported personality by its name derived from the domain,
 cluster and target. Resolve ambiguous upgrade or personality records in SDDC Manager.
