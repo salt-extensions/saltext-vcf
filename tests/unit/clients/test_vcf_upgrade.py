@@ -1349,6 +1349,28 @@ def test_checkpoint_lock_prevents_concurrent_mutation(workflow):
     obj.create_upgrade.assert_not_called()
 
 
+def test_checkpoint_lock_uses_msvcrt_where_fcntl_is_missing(workflow, monkeypatch):
+    orch, _obj = workflow
+    calls = []
+
+    def locking(_fd, mode, _nbytes):
+        calls.append(mode)
+        if mode == "lock-held":
+            raise OSError("locked")
+
+    fake = Mock(LK_NBLCK="nonblocking", LK_UNLCK="unlock", locking=locking)
+    monkeypatch.setattr(orchestration, "fcntl", None)
+    monkeypatch.setattr(orchestration, "msvcrt", fake, raising=False)
+    with orch._lock():
+        assert calls == ["nonblocking"]
+    assert calls == ["nonblocking", "unlock"]
+
+    fake.LK_NBLCK = "lock-held"
+    with pytest.raises(ERROR, match="Another upgrade"):
+        with orch._lock():
+            pass
+
+
 def test_state_test_mode_reports_none_and_does_not_monitor(monkeypatch):
     called = Mock(return_value={"changed": True, "comment": "would change", "data": {"id": "plan"}})
     monitor = Mock()
