@@ -172,11 +172,13 @@ class VcfUpgradeOrchestrator:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.checkpoint_file)
-            directory_fd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            if os.name != "nt":
+                # Directories cannot be opened (or fsynced) on Windows.
+                directory_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

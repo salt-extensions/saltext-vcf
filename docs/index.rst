@@ -64,6 +64,7 @@ See :doc:`topics/configuration` for the full pillar shape.
    topics/vsan-soap
    topics/vmsp-mediated
    topics/vcfa-integration
+   topics/vcf-upgrade
 
 .. toctree::
    :maxdepth: 2
