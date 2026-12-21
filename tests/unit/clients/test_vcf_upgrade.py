@@ -339,6 +339,19 @@ def test_pagination_follows_endpoint_numbering_by_default(first_page):
     ]
 
 
+@pytest.mark.parametrize("first", [0, 1])
+def test_pagination_can_start_on_the_last_page(first):
+    client = transport.SddcManagerClient("manager.test", "u", "secret")
+    last = first + 1
+    client.get = Mock(
+        side_effect=[
+            {"elements": ["first"], "pageMetadata": {"pageNumber": first, "totalPages": 2}},
+            {"elements": ["last"], "pageMetadata": {"pageNumber": last, "totalPages": 2}},
+        ]
+    )
+    assert client.elements("/example", {"pageNumber": last}) == ["last"]
+
+
 def test_pagination_requires_the_first_page_number_when_more_pages_exist():
     obj = transport.SddcManagerClient("manager.test", "u", "secret")
     obj.get = Mock(return_value={"elements": [1], "pageMetadata": {"totalPages": 2}})

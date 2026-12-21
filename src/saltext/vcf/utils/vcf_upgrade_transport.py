@@ -195,7 +195,16 @@ class SddcManagerClient:
         out = []
         pages_read = 0
         total_pages = 1
-        requested_page = None
+        requested_page = params.pop("pageNumber", None)
+        if requested_page is not None:
+            requested_page = int(requested_page)
+            metadata = self.get(path, params=params or None).get("pageMetadata") or {}
+            first_page = int(metadata.get("pageNumber", 0))
+            pages_read = requested_page - first_page
+            total_pages = int(metadata.get("totalPages", 1))
+            if not 0 <= pages_read < total_pages:
+                raise CommandExecutionError(f"Invalid starting page in {path}")
+            params["pageNumber"] = requested_page
         while True:
             data = self.get(path, params=params or None)
             rows = data.get("elements")
