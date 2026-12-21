@@ -19,6 +19,8 @@ from saltext.vcf.utils.vcf_upgrade_transport import boolean
 from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 
 DEPOT_SYNC_PATH = "/v1/system/settings/depot/depot-sync-info"
+CONFIG_DRIFTS_PATH = "/v1/config-drifts"
+CONFIG_RECONCILIATIONS_PATH = "/v1/config-drift-reconciliations"
 ACTIVE_DEPOT_SYNC = {"SYNC_IN_PROGRESS", "RUNNING", "PENDING", "STARTED", "SYNCING"}
 UNSUPPORTED_CATALOG_HTTP = {404, 501}
 TRANSIENT_RELEASE_SAVE_HTTP = {408, 500, 502, 503, 504}
@@ -516,6 +518,70 @@ class VcfUpgradeProvider:
 
     def domain_release(self, domain_id):
         return self.client.get(f"/v1/releases/domains/{_id(domain_id, 'domain_id')}")
+
+    def _configuration_tasks(self, domain_id):
+        return {
+            _id(task.get("id"), "task_id"): task
+            for task in self.client.elements("/v1/tasks", {"resourceId": domain_id})
+            if task.get("type") == "CONFIGURATION_RECONCILIATION"
+            and any(
+                resource.get("type") == "DOMAIN" and resource.get("resourceId") == domain_id
+                for resource in task.get("resources") or []
+            )
+        }
+
+    def reconcile_configuration(self, domain_id, *, dry_run=False, timeout=7200, interval=60):
+        """Apply all applicable domain configuration upgrades and wait for the task."""
+        domain_id = _id(domain_id, "domain_id")
+        poll_settings(timeout, interval)
+        scope = {"resourceId": domain_id}
+        pending = self.client.elements(CONFIG_DRIFTS_PATH, scope)
+        result = {
+            "changed": bool(pending),
+            "domainId": domain_id,
+            "configurationIds": [_id(item.get("id"), "config_id") for item in pending],
+        }
+        if boolean(dry_run):
+            return result
+
+        known = self._configuration_tasks(domain_id)
+        active = [
+            task_id
+            for task_id, task in known.items()
+            if str(task.get("status", "")).upper().replace(" ", "_")
+            not in SUCCESS_UPGRADE | FAIL_UPGRADE | {"COMPLETED"}
+        ]
+        if len(active) > 1:
+            raise CommandExecutionError(
+                f"Multiple configuration reconciliation tasks for {domain_id}"
+            )
+        if active:
+            task_id = active[0]
+            result["changed"] = False
+        elif not pending:
+            return result
+        else:
+            try:
+                task = self.client.post(
+                    CONFIG_RECONCILIATIONS_PATH,
+                    {"reconciliationForResources": [{**scope, "applyAll": True}]},
+                    expected=(202,),
+                )
+                task_id = _id(task.get("id"), "task_id")
+            except (SddcConnectionError, SddcHttpError) as exc:
+                if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_HTTP:
+                    raise
+                new = self._configuration_tasks(domain_id).keys() - known.keys()
+                if len(new) != 1:
+                    raise CommandExecutionError(
+                        f"Configuration reconciliation outcome unknown for {domain_id}; "
+                        "inspect SDDC Manager tasks before retrying"
+                    ) from exc
+                task_id = new.pop()
+        self.client.wait_task(
+            task_id, timeout=timeout, interval=interval, collection=CONFIG_RECONCILIATIONS_PATH
+        )
+        return {**result, "taskId": task_id}
 
     def _release_scope(self, domain_id):
         domain = self.client.get(f"/v1/domains/{domain_id}")

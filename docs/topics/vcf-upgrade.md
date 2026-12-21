@@ -235,6 +235,13 @@ HOST SLS resolves the ESXi image version from the selected HOST bundle unless th
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the
 [formula configuration](../../vcf-infra/vcf-upgrade/README.md#esxi-image-configuration).
 
+When HOST is selected, the full SLS runs `vcf-upgrade.configuration` after the
+component upgrades. The state asks SDDC Manager to apply all applicable domain
+configuration upgrades and waits for the task to succeed. It resumes a matching
+active reconciliation for that domain. If a submission loses its response and
+no unique new reconciliation can be found, inspect SDDC Manager tasks before
+retrying.
+
 Set `schedule_for_later: false` to approve an immediate start. For a scheduled
 start, set `schedule_for_later: true` and supply a future, timezone-qualified
 `scheduled_timestamp`. Monitoring remains bounded by `upgrade_timeout_seconds`,

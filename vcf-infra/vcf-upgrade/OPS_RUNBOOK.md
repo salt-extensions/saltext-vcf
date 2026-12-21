@@ -230,7 +230,7 @@ do not want a terminal tied up. Check progress with `GET /v1/upgrades` or the SD
 | `ID ... multiple state declarations of the same type` | an old formula with several steps under one ID | use the current formula |
 | `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | Supply the SDDC Manager domain UUID or omit `domain_id` and set `domain_name` |
 | `no matching PATCH bundle in the depot for target <build>` | the requested component and build have no matching PATCH entry | section 6 lists how to check the depot |
-| `Creation outcome unknown` | SDDC Manager may have accepted the request | Inspect the tasks for the selected domain before retrying |
+| `Creation outcome unknown` or `Configuration reconciliation outcome unknown` | SDDC Manager may have accepted the request | Inspect the tasks for the selected domain before retrying |
 | `completion unconfirmed` | A successful upgrade record conflicts with current applicability or current evidence is incomplete | Check the selected bundle and resource scope in SDDC Manager |
 | `Post-upgrade inventory validation failed for NSX_EDGE` | One or more selected Edge clusters failed the health check | Check Edge health and bundle progress for the selected clusters |
 | `HTTP 400 (UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE ...)` | bundle not applicable to the domain, for example NSX 9.2.0 while SDDC Manager is on 9.1.x | choose a bundle that matches the current release, or upgrade SDDC Manager first |

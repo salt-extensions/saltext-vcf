@@ -32,6 +32,97 @@ def provider():
     return obj
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_domain_configuration_reconciliation_applies_all(provider, dry_run):
+    provider.client.elements.return_value = [{"id": "feature-1", "type": "FEATURE"}]
+    provider.client.post.return_value = {"id": "reconciliation-1"}
+
+    result = provider.reconcile_configuration("domain-1", dry_run=dry_run)
+
+    assert result["changed"]
+    assert result["configurationIds"] == ["feature-1"]
+    if dry_run:
+        provider.client.post.assert_not_called()
+        provider.client.wait_task.assert_not_called()
+    else:
+        provider.client.post.assert_called_once_with(
+            "/v1/config-drift-reconciliations",
+            {"reconciliationForResources": [{"resourceId": "domain-1", "applyAll": True}]},
+            expected=(202,),
+        )
+        provider.client.wait_task.assert_called_once_with(
+            "reconciliation-1",
+            timeout=7200,
+            interval=60,
+            collection="/v1/config-drift-reconciliations",
+        )
+
+
+@pytest.mark.parametrize("outcome", ["active", "lost", "ambiguous"])
+def test_configuration_reconciliation_recovers_only_the_selected_domain(provider, outcome):
+    task = {
+        "id": "reconciliation-1",
+        "type": "CONFIGURATION_RECONCILIATION",
+        "status": "In Progress",
+        "resources": [{"type": "DOMAIN", "resourceId": "domain-1"}],
+    }
+    unrelated = {
+        **task,
+        "id": "other",
+        "resources": [{"type": "DOMAIN", "resourceId": "domain-2"}],
+    }
+    if outcome == "active":
+        provider.client.elements.side_effect = [[], [unrelated, task]]
+    else:
+        discovered = [unrelated, task] if outcome == "lost" else [unrelated]
+        provider.client.elements.side_effect = [[{"id": "fix-1"}], [unrelated], discovered]
+        provider.client.post.side_effect = transport.SddcConnectionError("response lost")
+
+    if outcome == "ambiguous":
+        with pytest.raises(ERROR, match="outcome unknown"):
+            provider.reconcile_configuration("domain-1")
+        provider.client.wait_task.assert_not_called()
+    else:
+        result = provider.reconcile_configuration("domain-1")
+        assert result["taskId"] == "reconciliation-1"
+        assert result["changed"] is (outcome == "lost")
+        assert provider.client.wait_task.call_args.args == ("reconciliation-1",)
+    assert provider.client.post.call_count == (outcome != "active")
+
+
+def test_domain_configuration_reconciliation_skips_empty_list(provider):
+    provider.client.elements.return_value = []
+
+    assert not provider.reconcile_configuration("domain-1")["changed"]
+    provider.client.elements.assert_any_call("/v1/config-drifts", {"resourceId": "domain-1"})
+    provider.client.post.assert_not_called()
+    provider.client.wait_task.assert_not_called()
+
+
+def test_domain_configuration_reconciliation_propagates_failure(provider):
+    provider.client.elements.return_value = [{"id": "feature-1"}]
+    provider.client.post.return_value = {"id": "reconciliation-1"}
+    provider.client.wait_task.side_effect = ERROR("Reconciliation failed")
+
+    with pytest.raises(ERROR, match="Reconciliation failed"):
+        provider.reconcile_configuration("domain-1")
+
+
+def test_domain_configuration_reconciliation_propagates_rejection(provider):
+    provider.client.elements.return_value = [{"id": "fix-1"}]
+    error = transport.SddcHttpError(
+        "POST", "/v1/config-drift-reconciliations", 400, "Reconciliation rejected"
+    )
+    provider.client.post.side_effect = error
+
+    with pytest.raises(transport.SddcHttpError) as caught:
+        provider.reconcile_configuration("domain-1")
+
+    assert caught.value is error
+    provider.client.post.assert_called_once()
+    provider.client.wait_task.assert_not_called()
+
+
 def bundle(version="9.1.0-123", status="SUCCESSFUL", component="SDDC_MANAGER", bid="bundle-1"):
     return {
         "id": bid,
@@ -226,6 +317,32 @@ def response(status=200, data=None, text=None):
     obj.text = json.dumps(data if data is not None else {}) if text is None else text
     obj.json.return_value = data if data is not None else {}
     return obj
+
+
+def test_configuration_reconciliation_uses_public_task_endpoint():
+    obj = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    obj.client.session.request = Mock(
+        side_effect=[
+            response(data={"accessToken": "test-token"}),
+            response(data={"elements": [{"id": "feature-1"}]}),
+            response(data={"elements": []}),
+            response(202, {"id": "reconciliation-1"}),
+            response(data={"id": "reconciliation-1", "status": "Successful"}),
+        ]
+    )
+
+    assert obj.reconcile_configuration("domain-1")["taskId"] == "reconciliation-1"
+
+    assert [
+        (call.args[0], call.args[1].removeprefix(obj.client.base_url))
+        for call in obj.client.session.request.call_args_list
+    ] == [
+        ("POST", "/v1/tokens"),
+        ("GET", "/v1/config-drifts"),
+        ("GET", "/v1/tasks"),
+        ("POST", "/v1/config-drift-reconciliations"),
+        ("GET", "/v1/config-drift-reconciliations/reconciliation-1"),
+    ]
 
 
 def test_http_error_reports_whitelisted_api_message_without_secrets():

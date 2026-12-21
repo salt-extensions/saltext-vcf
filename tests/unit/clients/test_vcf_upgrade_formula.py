@@ -27,6 +27,7 @@ UPGRADE_FUNCTIONS = (
     "component_reported",
     "host_image_imported",
     "host_clusters_upgraded",
+    "configuration_reconciled",
 )
 
 
@@ -271,6 +272,8 @@ def test_full_workflow_prepares_once_before_all_components(formula, sequence):
                 f"vcf-upgrade-{slug}-{step}"
                 for step in ("validate", "precheck", "upgrade", "report")
             )
+    if "HOST" in selected:
+        expected.append("vcf-upgrade-configuration")
     assert called == expected
     assert all(result[state_id]["result"] is True for state_id in expected)
 
@@ -289,6 +292,8 @@ def test_single_component_pillar_runs_only_selected_component(formula, ctype, sl
     called, result = execute(engine, high)
     if ctype == "HOST":
         expected = ["vcf-upgrade-host-domain-1-upgrade"]
+        if not standalone:
+            expected.append("vcf-upgrade-configuration")
         upgrade_function = "host_clusters_upgraded"
     else:
         expected = [
@@ -362,6 +367,13 @@ def test_sddc_manager_failure_blocks_later_components(formula):
     assert called[0] == RELEASE_ID
     assert result[RELEASE_ID]["result"] is True
     assert all(name.startswith("vcf-upgrade-sddc-manager-") for name in called[1:])
+
+
+def test_host_failure_blocks_domain_configuration(formula):
+    engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component("HOST")])
+    called, result = execute(engine, high, fail="vcf-upgrade-host-domain-1-upgrade")
+    assert "vcf-upgrade-configuration" not in called
+    assert result["vcf-upgrade-configuration"]["result"] is False
 
 
 def test_unchanged_preparation_allows_component_execution(formula):

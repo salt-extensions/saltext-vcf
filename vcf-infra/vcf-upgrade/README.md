@@ -21,6 +21,14 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 | 4 | `vcf-upgrade.vcenter` | `VCENTER` |
 | 5 | `vcf-upgrade.host` | `HOST`, one workflow per cluster |
 | 6 | `vcf-upgrade.nsx-edge` | `NSX_EDGE` (after the hosts) |
+| 7 | `vcf-upgrade.configuration` | All applicable SDDC Manager configuration upgrades for the domain |
+
+When HOST is configured, the full workflow reconciles configuration after the
+component states succeed. It applies both fixes and features through SDDC Manager
+and waits for the reconciliation task. Pipelines that run the per-cluster HOST
+SLS separately run `vcf-upgrade.configuration` once after their HOST jobs succeed,
+using the domain's Salt target.
+
 A component starts only when its prerequisites have succeeded;
 the first failure stops dependent work. Run one component alone with
 `salt-call state.apply vcf-upgrade.vcenter`.

@@ -41,6 +41,11 @@ def domain_release_prepared(name, **kwargs):
     return _call(name, "vcf_upgrade.prepare_domain_release", **kwargs)
 
 
+def configuration_reconciled(name, **kwargs):
+    """Ensure all applicable SDDC Manager configuration upgrades are applied."""
+    return _call(name, "vcf_upgrade.reconcile_configuration", **kwargs)
+
+
 def upgrade_created(name, **kwargs):
     """Create a draft or submit an explicitly approved direct upgrade after prechecks."""
     return _call(name, "vcf_upgrade.create_upgrade", **kwargs)
