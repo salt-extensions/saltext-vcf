@@ -189,25 +189,34 @@ class SddcManagerClient:
     def patch(self, path, body=None, expected=(200, 202)):
         return self._request_raw("PATCH", path, json=body, expected=expected)
 
-    def elements(self, path, params=None, *, first_page=0):
-        """Read every page using the endpoint's page numbering."""
+    def elements(self, path, params=None):
+        """Read all pages, using the first response to infer page numbering."""
         params = dict(params or {})
         out = []
-        page = first_page
+        pages_read = 0
+        total_pages = 1
+        requested_page = None
         while True:
             data = self.get(path, params=params or None)
             rows = data.get("elements")
             if not isinstance(rows, list):
                 raise CommandExecutionError(f"Missing elements list in {path}")
-            out.extend(rows)
             metadata = data.get("pageMetadata") or {}
-            total = int(metadata.get("totalPages", 1))
-            if page - first_page + 1 >= total:
-                return out
-            if not rows or int(metadata.get("pageNumber", page)) != page:
+            page_number = metadata.get("pageNumber")
+            page = int(page_number) if page_number is not None else requested_page
+            if requested_page is not None and page != requested_page:
                 raise CommandExecutionError(f"Invalid pagination in {path}")
-            page += 1
-            params = {**params, "pageNumber": page}
+            out.extend(rows)
+            pages_read += 1
+            total_pages = int(metadata.get("totalPages", total_pages))
+            if pages_read >= total_pages:
+                return out
+            if page is None:
+                raise CommandExecutionError(f"Missing pageNumber for paginated response in {path}")
+            if not rows:
+                raise CommandExecutionError(f"Invalid pagination in {path}")
+            requested_page = page + 1
+            params = {**params, "pageNumber": requested_page}
 
     def get_task(self, task_id):
         return self.get(f"/v1/tasks/{task_id}")

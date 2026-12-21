@@ -44,6 +44,8 @@ REPLACEABLE_UPGRADE_FAILURES = {
 COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
 # NSX_EDGE is a sequence/user-facing component; SDDC Manager upgrades it through the NSX bundle.
 API_COMPONENT = {"NSX_EDGE": "NSX_T_MANAGER"}
+# (component, requested image type, depot bundle type) eligible for UNKNOWN verification.
+UNKNOWN_IMAGE_CATALOG_FALLBACKS = {("SDDC_MANAGER", "PATCH", "SDDC_MANAGER")}
 
 
 def _version(value):
@@ -252,38 +254,43 @@ class VcfUpgradeProvider:
             result.append(f"{v} (released {d})" if d else v)
         return result
 
-    def _sddc_patch_catalog(self):
+    def _release_catalog_versions(self, image_type):
+        """Index raw catalog versions by component, image type, and bundle ID."""
         try:
             releases = self.client.elements(
                 "/v1/releases/vcf/release-components",
-                {"imageType": "PATCH", "lifecycleManagedBy": "SDDC_MANAGER_VCF"},
-                first_page=1,
+                {"imageType": image_type, "lifecycleManagedBy": "SDDC_MANAGER_VCF"},
             )
         except SddcHttpError as exc:
             if exc.status_code not in {404, 501}:
                 raise
-            return set()
-        return {
-            (artifact["id"], version["productVersion"])
-            for release in releases
-            for component in release.get("components") or []
-            if component.get("name") == "SDDC_MANAGER"
-            for version in component.get("versions") or []
-            if version.get("productVersion")
-            for artifact in (version.get("artifacts") or {}).get("bundles") or []
-            if artifact.get("id") and artifact.get("type") == "PATCH"
-        }
+            return {}
+
+        versions = {}
+        for release in releases:
+            for component in release.get("components") or []:
+                component_name = component.get("name")
+                if not component_name:
+                    continue
+                for version in component.get("versions") or []:
+                    product_version = version.get("productVersion")
+                    if not product_version:
+                        continue
+                    artifacts = version.get("artifacts") or {}
+                    for bundle in artifacts.get("bundles") or []:
+                        bundle_id = bundle.get("id")
+                        if bundle_id and bundle.get("type") == image_type:
+                            key = (component_name, image_type, bundle_id)
+                            versions.setdefault(key, set()).add(product_version)
+        return versions
 
     def _upgrade_bundles(self, bundles, component_type, image_type, *, target_version=None):
-        """Resolve legacy SDDC Manager patch metadata using the release catalog."""
+        """Match depot bundles, using the release catalog for supported UNKNOWN entries."""
         catalog = None
         for bundle in bundles:
             typed = _matching_components(bundle, component_type, image_type)
-            if (
-                component_type != "SDDC_MANAGER"
-                or image_type != "PATCH"
-                or bundle.get("type") != "SDDC_MANAGER"
-            ):
+            bundle_spec = (component_type, image_type, bundle.get("type"))
+            if bundle_spec not in UNKNOWN_IMAGE_CATALOG_FALLBACKS:
                 if typed:
                     yield bundle
                 continue
@@ -309,11 +316,10 @@ class VcfUpgradeProvider:
                 if not _version_match(target_version, version):
                     continue
                 if catalog is None:
-                    catalog = self._sddc_patch_catalog()
-                if any(
-                    bundle_id == bundle["id"] and _version(product_version) == target
-                    for bundle_id, product_version in catalog
-                ):
+                    catalog = self._release_catalog_versions(image_type)
+                key = (component_type, image_type, bundle["id"])
+                versions = catalog.get(key, ())
+                if any(_version(product_version) == target for product_version in versions):
                     yield {**bundle, "_sddc_patch_target_version": version}
 
     def depot_sync_info(self):
@@ -1333,7 +1339,7 @@ class VcfUpgradeProvider:
         versions = {c.get("toVersion") for c in _matching_components(b, component_type, "PATCH")}
         if len(versions) == 1 and None not in versions:
             return versions.pop()
-        if not versions and component_type == "SDDC_MANAGER":
+        if not versions:
             bundle = next(self._upgrade_bundles([b], component_type, "PATCH"), None)
             if bundle:
                 return bundle_target_version(bundle)
