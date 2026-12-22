@@ -458,7 +458,61 @@ def test_info_error_codes_do_not_fail_a_successful_precheck(provider):
     assert result["failed"] is False and result["issues"] == []
 
 
-def test_precheck_reports_importance_and_severity_for_each_finding(provider):
+@pytest.mark.parametrize(
+    ("warning_fields", "remediations"),
+    [
+        pytest.param(
+            {
+                "errorCode": "bundle.warning",
+                "message": "Bundle needs attention",
+                "remediationMessage": "Check the depot",
+            },
+            [{"message": "Check the depot"}],
+            id="9.0-error",
+        ),
+        pytest.param(
+            {
+                "remediationMessage": "Verify the depot credentials",
+                "remediations": [{"message": "Verify the depot URL"}],
+                "notifications": [
+                    {
+                        "severity": "WARNING",
+                        "message": "Bundle needs attention",
+                        "remediations": [
+                            {"message": "Check the depot", "link": "https://example.com/depot"},
+                            {"message": "Download the bundle"},
+                        ],
+                    }
+                ],
+            },
+            [
+                {"message": "Check the depot", "link": "https://example.com/depot"},
+                {"message": "Download the bundle"},
+                {"message": "Verify the depot URL"},
+                {"message": "Verify the depot credentials"},
+            ],
+            id="9.1-notification",
+        ),
+        pytest.param(
+            {
+                "errorCode": "bundle.info",
+                "context": {
+                    "severity": "INFO",
+                    "importanceLevel": "WARNING",
+                    "validationName": "Upgrade bundle validation",
+                },
+                "remediationMessage": "Check the depot",
+                "remediationUrl": "https://example.com/depot",
+                "notifications": [{"severity": "WARNING", "message": "Bundle needs attention"}],
+            },
+            [{"message": "Check the depot", "link": "https://example.com/depot"}],
+            id="9.1-notification-with-parent-remediation",
+        ),
+    ],
+)
+def test_precheck_reports_importance_and_severity_for_each_finding(
+    provider, warning_fields, remediations
+):
     provider.client.get.return_value = {
         "status": "COMPLETED_WITH_SUCCESS",
         "validationResult": {
@@ -477,21 +531,38 @@ def test_precheck_reports_importance_and_severity_for_each_finding(provider):
                     "remediationMessage": "Perform a backup",
                 },
                 {
-                    "errorCode": "bundle.warning",
                     "context": {
                         "severity": "WARNING",
                         "importanceLevel": "WARNING",
                         "validationName": "Upgrade bundle validation",
                     },
+                    **warning_fields,
                 },
             ],
         },
     }
     result = provider.precheck_status("run-1")
-    backup = next(i for i in result["issues"] if i.get("validationName") == "vCenter backup")
-    assert backup["importanceLevel"] == "CRITICAL"
-    assert backup["validationStatus"] == "VALIDATION_FAILED"
-    assert backup["remediationMessage"] == "Perform a backup"
+    aggregate, backup, bundle = result["issues"]
+    assert aggregate["validationName"] is None
+    assert aggregate["remediations"] == []
+    assert backup == {
+        "severity": "ERROR",
+        "resource": None,
+        "validationName": "vCenter backup",
+        "importanceLevel": "CRITICAL",
+        "validationStatus": "VALIDATION_FAILED",
+        "message": "Backup missing",
+        "remediations": [{"message": "Perform a backup"}],
+    }
+    assert bundle == {
+        "severity": "WARNING",
+        "resource": None,
+        "validationName": "Upgrade bundle validation",
+        "importanceLevel": "WARNING",
+        "validationStatus": None,
+        "message": "Bundle needs attention",
+        "remediations": remediations,
+    }
     with pytest.raises(ERROR) as exc:
         provider.wait_precheck("run-1", timeout=1, interval=0.01)
     assert "vCenter backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)

@@ -810,6 +810,16 @@ class VcfUpgradeProvider:
         if not isinstance(node, dict):
             return
         ctx = node.get("context") or {}
+        # SDDC Manager 9.0 returns remediationMessage on the error node.
+        # Convert it to the 9.1 list format before filtering, since an INFO
+        # node can carry remediation for a warning notification.
+        remediations = list(node.get("remediations") or [])
+        if remediation_message := node.get("remediationMessage"):
+            remediation = {"message": remediation_message}
+            if remediation_url := node.get("remediationUrl"):
+                remediation["link"] = remediation_url
+            if remediation not in remediations:
+                remediations.append(remediation)
         if node.get("errorCode"):
             # Successful runs also carry an errorCode (e.g. ``...info``) with INFO severity.
             # A missing or unknown severity is treated as an error.
@@ -825,13 +835,17 @@ class VcfUpgradeProvider:
                         "importanceLevel": ctx.get("importanceLevel"),
                         "validationStatus": ctx.get("validationStatus"),
                         "message": node.get("message"),
-                        "remediationMessage": node.get("remediationMessage"),
+                        "remediations": remediations,
                     }
                 )
         notes = node.get("notifications")
         if notes:
             for n in notes:
                 if n.get("severity") in {"ERROR", "WARNING"}:
+                    notification_remediations = list(n.get("remediations") or [])
+                    notification_remediations.extend(
+                        item for item in remediations if item not in notification_remediations
+                    )
                     out.append(
                         {
                             "severity": n.get("severity"),
@@ -840,7 +854,7 @@ class VcfUpgradeProvider:
                             "importanceLevel": ctx.get("importanceLevel"),
                             "validationStatus": ctx.get("validationStatus"),
                             "message": n.get("message"),
-                            "remediationMessage": n.get("remediationMessage"),
+                            "remediations": notification_remediations,
                         }
                     )
         else:
