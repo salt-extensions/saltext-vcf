@@ -433,10 +433,10 @@ class VcfUpgradeProvider:
         nsx_edge_only_upgrade=False,
         nsx_host_clusters_upgrade_parallel=False,
         nsx_edge_clusters_upgrade_parallel=False,
-        vcenter_upgrade_mechanism="InPlace",
-        vcenter_appliance_size="MEDIUM",
-        vcenter_appliance_storage_size="REGULAR",
-        vcenter_network_mode="AUTOMATIC",
+        vcenter_upgrade_mechanism=None,
+        vcenter_appliance_size=None,
+        vcenter_appliance_storage_size=None,
+        vcenter_network_mode=None,
         vcenter_temporary_ip=None,
         vcenter_temporary_subnet_mask=None,
         vcenter_temporary_gateway=None,
@@ -486,10 +486,9 @@ class VcfUpgradeProvider:
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 raise CommandExecutionError("HOST cluster does not belong to the selected domain")
         if component_type == "VCENTER":
-            if vcenter_upgrade_mechanism not in {"InPlace", "ReducedDowntimeMigration"}:
-                raise CommandExecutionError("Unsupported vcenter_upgrade_mechanism")
-            vcenter_network_mode = str(vcenter_network_mode).upper()
-            if vcenter_network_mode not in {"AUTOMATIC", "STATIC"}:
+            if vcenter_network_mode is not None:
+                vcenter_network_mode = str(vcenter_network_mode).upper()
+            if vcenter_network_mode not in {None, "AUTOMATIC", "STATIC"}:
                 raise CommandExecutionError(
                     "vcenter_network_mode must be AUTOMATIC (DHCP) or STATIC"
                 )
@@ -575,12 +574,17 @@ class VcfUpgradeProvider:
                 }
             ]
         elif component_type == "VCENTER":
-            v = {"resourceId": domain_id, "upgradeMechanism": vcenter_upgrade_mechanism}
-            if vcenter_upgrade_mechanism == "ReducedDowntimeMigration":
-                v["targetVcenterAppliance"] = {
-                    "applianceSize": vcenter_appliance_size,
-                    "storageSize": vcenter_appliance_storage_size,
-                }
+            # When omitted, SDDC Manager selects the mechanism for the versions.
+            v = {"resourceId": domain_id}
+            if vcenter_upgrade_mechanism is not None:
+                v["upgradeMechanism"] = vcenter_upgrade_mechanism
+            if vcenter_appliance_size or vcenter_appliance_storage_size:
+                v["targetVcenterAppliance"] = {}
+                if vcenter_appliance_size:
+                    v["targetVcenterAppliance"]["applianceSize"] = vcenter_appliance_size
+                if vcenter_appliance_storage_size:
+                    v["targetVcenterAppliance"]["storageSize"] = vcenter_appliance_storage_size
+            if vcenter_network_mode is not None:
                 v["temporaryNetwork"] = {"networkMode": vcenter_network_mode}
                 if vcenter_network_mode == "STATIC":
                     v["temporaryNetwork"].update(
@@ -590,7 +594,8 @@ class VcfUpgradeProvider:
                             "gateway": vcenter_temporary_gateway,
                         }
                     )
-            payload["vcenterUpgradeUserInputSpecs"] = [v]
+            if v.keys() != {"resourceId"}:
+                payload["vcenterUpgradeUserInputSpecs"] = [v]
 
         return payload
 

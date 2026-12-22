@@ -152,7 +152,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 | `HCX` | none. Runs after `SDDC_MANAGER` and before `NSX_T_MANAGER`. Uses a draft upgrade with prechecks. Post-upgrade validation checks only that the domain is `ACTIVE`, not the HCX version. |
 | `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
 | `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; `isEdgeOnlyUpgrade` is not used, VCF 9.0+ rejects it); **must run after the ESX host (`HOST`) upgrade**. |
-| `VCENTER` | `"options": {"vcenter_upgrade_mechanism": "InPlace"}` (or `ReducedDowntimeMigration`). Temporary networking is `"vcenter_network_mode": "AUTOMATIC"` (DHCP, default) or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. |
+| `VCENTER` | SDDC Manager selects the upgrade mechanism. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. |
 | `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or list the SDDC Manager `cluster_id` values to upgrade. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 
 ### Several components in one command
@@ -171,8 +171,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
         {"type": "HCX",           "target_build": "<release>-<build>"},
         {"type": "NSX_T_MANAGER", "target_build": "<release>-<build>",
          "options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}},
-        {"type": "VCENTER",       "target_build": "<release>-<build>",
-         "options": {"vcenter_upgrade_mechanism": "InPlace"}},
+        {"type": "VCENTER",       "target_build": "<release>-<build>"},
         {"type": "HOST",          "target_build": "<release>-<build>",
          "clusters": [{"cluster_id": "<SDDC Manager cluster UUID>"}]},
         {"type": "NSX_EDGE",      "target_build": "<release>-<build>"}

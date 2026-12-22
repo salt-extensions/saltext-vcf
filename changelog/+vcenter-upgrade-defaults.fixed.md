@@ -1,0 +1,1 @@
+Fixed vCenter upgrades so Reduced Downtime Migration uses the source appliance and disk sizes when sizing is unspecified, and SDDC Manager selects the upgrade mechanism and temporary network defaults when those settings are unset.

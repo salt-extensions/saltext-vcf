@@ -16,8 +16,6 @@ sequence:
       nsx_mp_upgrade: true
       nsx_datapath_appliance_upgrade: false
   - type: VCENTER
-    options:
-      vcenter_upgrade_mechanism: InPlace
   - type: HOST
   - type: NSX_EDGE
 options: {}
