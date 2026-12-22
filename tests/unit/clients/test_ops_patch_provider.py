@@ -1,9 +1,21 @@
 """Tests for clients.ops_patch_provider upgrade monitoring."""
 
+import itertools
+
 import pytest
 
 from saltext.vcf.clients import ops_patch_provider as mod
 from saltext.vcf.clients.ops_patch_provider import OpsPatchProvider
+
+
+def fake_clock(*values):
+    """Return a ``time.time`` stand-in that keeps returning the last value once exhausted.
+
+    Logging also calls ``time.time()``; a finite iterator would raise ``StopIteration`` there.
+    """
+    ticks = itertools.chain(values, itertools.repeat(values[-1]))
+    return lambda: next(ticks)
+
 
 PAK = "vRealizeOperationsManagerEnterprise-912012345678"
 PATH = f"/casa/upgrade/cluster/pak/{PAK}/status"
@@ -132,8 +144,7 @@ def test_successful_poll_resets_transient_counter(provider):
 
 
 def test_timeout(provider, monkeypatch):
-    clock = iter([0, 0, 100, 100])
-    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+    monkeypatch.setattr(mod.time, "time", fake_clock(0, 0, 100, 100))
     feed(provider, status("IN_PROGRESS", "IN_PROGRESS"), status("IN_PROGRESS", "IN_PROGRESS"))
     with pytest.raises(mod.CommandExecutionError, match="Timed out"):
         provider.wait_for_upgrade_completion(pak_id=PAK, timeout_seconds=10)
@@ -194,8 +205,7 @@ def test_wait_for_pak_candidate_fails_on_failed(provider):
 
 
 def test_wait_for_pak_candidate_times_out(provider, monkeypatch):
-    clock = iter([0, 0, 100])
-    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+    monkeypatch.setattr(mod.time, "time", fake_clock(0, 0, 100))
     feed(provider, status("INITIAL", "INITIAL"), status("INITIAL", "INITIAL"))
     with pytest.raises(mod.CommandExecutionError, match="to become CANDIDATE"):
         provider.wait_for_pak_candidate(PAK, timeout_seconds=10)
@@ -244,8 +254,7 @@ def test_confirm_started_when_a_slice_reports_an_action(provider):
 
 
 def test_confirm_not_started_when_nothing_changed(provider, monkeypatch):
-    clock = iter([0, 0, 500])
-    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+    monkeypatch.setattr(mod.time, "time", fake_clock(0, 0, 500))
     same = status("CANDIDATE", "CANDIDATE", "DEPLOYED_NEW_UPGRADE_CONTENT")
     feed(provider, same, same)
     assert provider.confirm_pak_install_started(PAK, baseline=BASE, timeout_seconds=10) is None
@@ -259,8 +268,7 @@ def test_confirm_raises_on_failed(provider):
 
 def test_confirm_unreachable_at_timeout_is_unknown_not_failure(provider, monkeypatch):
     """Operations restarts its services during an upgrade, so an unreachable status is not 'not started'."""
-    clock = iter([0, 0, 500])
-    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+    monkeypatch.setattr(mod.time, "time", fake_clock(0, 0, 500))
     feed(provider, RuntimeError("503"), RuntimeError("503"))
     assert provider.confirm_pak_install_started(PAK, baseline=BASE, timeout_seconds=10) == (
         "UNKNOWN",
