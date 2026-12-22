@@ -250,13 +250,16 @@ def test_create_payloads(provider, component):
 
 
 def _rdu_payload(provider, **options):
-    return provider.build_upgrade_payload(
+    spec = provider.build_upgrade_payload(
         "domain-1",
         "bundle-1",
         "9.1.0-123",
         "VCENTER",
+        vcenter_upgrade_mechanism="ReducedDowntimeMigration",
         **options,
-    )["vcenterUpgradeUserInputSpecs"][0]["temporaryNetwork"]
+    )["vcenterUpgradeUserInputSpecs"][0]
+    assert spec["upgradeMechanism"] == "ReducedDowntimeMigration"
+    return spec["temporaryNetwork"]
 
 
 def test_vcenter_rdu_static_network_payload(provider):
