@@ -188,24 +188,42 @@ class SddcManagerClient:
         return self._request_raw("PATCH", path, json=body, expected=expected)
 
     def elements(self, path, params=None):
-        """Read every page using VCF's zero-based page metadata."""
+        """Read all pages, using the first response to infer page numbering."""
         params = dict(params or {})
         out = []
-        page = 0
+        pages_read = 0
+        total_pages = 1
+        requested_page = params.pop("pageNumber", None)
+        if requested_page is not None:
+            requested_page = int(requested_page)
+            metadata = self.get(path, params=params or None).get("pageMetadata") or {}
+            first_page = int(metadata.get("pageNumber", 0))
+            pages_read = requested_page - first_page
+            total_pages = int(metadata.get("totalPages", 1))
+            if not 0 <= pages_read < total_pages:
+                raise CommandExecutionError(f"Invalid starting page in {path}")
+            params["pageNumber"] = requested_page
         while True:
             data = self.get(path, params=params or None)
             rows = data.get("elements")
             if not isinstance(rows, list):
                 raise CommandExecutionError(f"Missing elements list in {path}")
-            out.extend(rows)
             metadata = data.get("pageMetadata") or {}
-            total = int(metadata.get("totalPages", 1))
-            if page + 1 >= total:
-                return out
-            if not rows or int(metadata.get("pageNumber", page)) != page:
+            page_number = metadata.get("pageNumber")
+            page = int(page_number) if page_number is not None else requested_page
+            if requested_page is not None and page != requested_page:
                 raise CommandExecutionError(f"Invalid pagination in {path}")
-            page += 1
-            params["pageNumber"] = page
+            out.extend(rows)
+            pages_read += 1
+            total_pages = int(metadata.get("totalPages", total_pages))
+            if pages_read >= total_pages:
+                return out
+            if page is None:
+                raise CommandExecutionError(f"Missing pageNumber for paginated response in {path}")
+            if not rows:
+                raise CommandExecutionError(f"Invalid pagination in {path}")
+            requested_page = page + 1
+            params = {**params, "pageNumber": requested_page}
 
     def get_task(self, task_id):
         return self.get(f"/v1/tasks/{task_id}")
