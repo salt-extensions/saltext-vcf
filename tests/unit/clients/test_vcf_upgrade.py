@@ -163,6 +163,44 @@ def test_pagination_can_start_on_the_last_page(first):
         ]
     )
     assert client.elements("/example", {"pageNumber": last}) == ["last"]
+    assert [call.kwargs["params"] for call in client.get.call_args_list] == [
+        None,
+        {"pageNumber": last},
+    ]
+
+
+@pytest.mark.parametrize("start", [0, 3])
+def test_pagination_rejects_a_start_outside_the_reported_range(start):
+    client = transport.SddcManagerClient("manager.test", "u", "secret")
+    client.get = Mock(
+        return_value={"elements": [1], "pageMetadata": {"pageNumber": 1, "totalPages": 2}}
+    )
+
+    with pytest.raises(ERROR, match="Invalid starting page"):
+        client.elements("/v1/bundles", {"pageNumber": start})
+    client.get.assert_called_once_with("/v1/bundles", params=None)
+
+
+def test_pagination_rejects_a_repeated_page_on_the_final_request():
+    client = transport.SddcManagerClient("manager.test", "u", "secret")
+    client.get = Mock(
+        return_value={"elements": [1], "pageMetadata": {"pageNumber": 1, "totalPages": 2}}
+    )
+
+    with pytest.raises(ERROR, match="Invalid pagination"):
+        client.elements("/v1/bundles")
+    assert [call.kwargs["params"] for call in client.get.call_args_list] == [
+        None,
+        {"pageNumber": 2},
+    ]
+
+
+def test_pagination_accepts_an_unpaginated_response():
+    client = transport.SddcManagerClient("manager.test", "u", "secret")
+    client.get = Mock(return_value={"elements": [1]})
+
+    assert client.elements("/v1/bundles") == [1]
+    client.get.assert_called_once_with("/v1/bundles", params=None)
 
 
 def test_pagination_requires_the_first_page_number_when_more_pages_exist():
