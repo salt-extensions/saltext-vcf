@@ -15,14 +15,14 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 `vcf-upgrade.vcf-upgrade` includes one SLS per component and chains
 them in the fixed order:
 
-| Order | SLS | Component |
-|---|---|---|
-| 1 | `vcf-upgrade.sddc-manager` | `SDDC_MANAGER` |
-| 2 | `vcf-upgrade.hcx` | `HCX` |
-| 3 | `vcf-upgrade.nsx-manager` | `NSX_T_MANAGER` |
-| 4 | `vcf-upgrade.vcenter` | `VCENTER` |
-| 5 | `vcf-upgrade.host` | `HOST`, one workflow per cluster |
-| 6 | `vcf-upgrade.nsx-edge` | `NSX_EDGE` (after the hosts) |
+| Order | SLS                        | Component                        |
+| ----- | -------------------------- | -------------------------------- |
+| 1     | `vcf-upgrade.sddc-manager` | `SDDC_MANAGER`                   |
+| 2     | `vcf-upgrade.hcx`          | `HCX`                            |
+| 3     | `vcf-upgrade.nsx-manager`  | `NSX_T_MANAGER`                  |
+| 4     | `vcf-upgrade.vcenter`      | `VCENTER`                        |
+| 5     | `vcf-upgrade.host`         | `HOST`, one workflow per cluster |
+| 6     | `vcf-upgrade.nsx-edge`     | `NSX_EDGE` (after the hosts)     |
 
 A component starts only when the previous component's SLS fully
 succeeded; the first failure stops the run. Run one component alone
@@ -68,13 +68,13 @@ Each component and explicitly listed HOST cluster runs as separate
 states, `vcf-upgrade-<slug>[-<cluster>]-<step>`. Each state requires
 the preceding step.
 
-| Step | State function | What it does |
-|---|---|---|
-| `image` (HOST only) | `vcf_upgrade.host_image_imported` | Commits the vCenter image and imports it into SDDC Manager. Saves the returned personality ID for the upgrade draft. |
-| `validate` | `vcf_upgrade.component_validated` | Changes nothing: resolves the target, checks the bundle and whether the component applies. |
-| `precheck` | `vcf_upgrade.component_prechecked` | Downloads the bundle, creates the draft and runs the prechecks. Never starts the upgrade. |
-| `upgrade` | `vcf_upgrade.component_upgraded` | Executes the upgrade and waits for it to finish. Prechecks that have not passed are run first. |
-| `report` | `vcf_upgrade.component_reported` | Verifies the target version in the inventory. Fails if the component was not upgraded. |
+| Step                | State function                     | What it does                                                                                                         |
+| ------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `image` (HOST only) | `vcf_upgrade.host_image_imported`  | Commits the vCenter image and imports it into SDDC Manager. Saves the returned personality ID for the upgrade draft. |
+| `validate`          | `vcf_upgrade.component_validated`  | Changes nothing: resolves the target, checks the bundle and whether the component applies.                           |
+| `precheck`          | `vcf_upgrade.component_prechecked` | Downloads the bundle, creates the draft and runs the prechecks. Never starts the upgrade.                            |
+| `upgrade`           | `vcf_upgrade.component_upgraded`   | Executes the upgrade and waits for it to finish. Prechecks that have not passed are run first.                       |
+| `report`            | `vcf_upgrade.component_reported`   | Verifies the target version in the inventory. Fails if the component was not upgraded.                               |
 
 For `SDDC_MANAGER`, creating the upgrade starts it, so `precheck`
 stops after its check set and `upgrade` creates it. With several

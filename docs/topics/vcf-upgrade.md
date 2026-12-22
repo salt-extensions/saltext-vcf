@@ -27,7 +27,7 @@ saltext.vcf:
     verify_ssl: true
   vcf_upgrade:
     # Illustrative value: replace with a discovered, supported exact build.
-    target_build: "9.1.0-12345678"
+    target_build: 9.1.0-12345678
     component_type: SDDC_MANAGER
     # domain_id: optional; otherwise resolve the MANAGEMENT domain
     lifecycle:
@@ -90,16 +90,16 @@ saltext.vcf:
   vcf_upgrade:
     sequence:
       - type: NSX_T_MANAGER
-        target_build: "9.1.0-12345678"
+        target_build: 9.1.0-12345678
         options:
           nsx_mp_upgrade: true
           nsx_datapath_appliance_upgrade: false
       - type: VCENTER
-        target_build: "9.1.0-12345678"
+        target_build: 9.1.0-12345678
         options:
           vcenter_upgrade_mechanism: InPlace
       - type: HOST
-        target_build: "9.1.0-12345678"
+        target_build: 9.1.0-12345678
         clusters:
           - name: management
             cluster_id: REPLACE_CLUSTER_UUID
