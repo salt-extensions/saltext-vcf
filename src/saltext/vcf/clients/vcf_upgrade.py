@@ -594,7 +594,7 @@ class VcfUpgradeProvider:
                             "gateway": vcenter_temporary_gateway,
                         }
                     )
-            if len(v) > 1:
+            if v.keys() != {"resourceId"}:
                 payload["vcenterUpgradeUserInputSpecs"] = [v]
 
         return payload
