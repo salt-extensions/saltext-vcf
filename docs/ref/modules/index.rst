@@ -24,11 +24,13 @@ _________________
     vcf_esxi_service
     vcf_esxi_syslog
     vcf_esxi_vlcm
+    vcf_fleet_lcm
     vcf_fleet_password
     vcf_hcx
     vcf_installer_appliance
     vcf_installer_bringup
     vcf_installer_topology
+    vcf_mgmt_components_upgrade
     vcf_nsx_cluster
     vcf_nsx_compute_collection
     vcf_nsx_context_profile
@@ -68,6 +70,7 @@ _________________
     vcf_nsx_upgrade
     vcf_nsx_uplink_profile
     vcf_nsx_vidm
+    vcf_ops_patch
     vcf_sddc_bundles
     vcf_sddc_certificates
     vcf_sddc_cluster
@@ -82,6 +85,7 @@ _________________
     vcf_sddc_upgrades
     vcf_sddc_vcenters
     vcf_sddc_workload_domain
+    vcf_upgrade
     vcf_vc_patch
     vcf_vcenter_appliance
     vcf_vcenter_cluster

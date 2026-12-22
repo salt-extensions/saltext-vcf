@@ -24,11 +24,13 @@ ______________
     esxi_service
     esxi_syslog
     esxi_vlcm
+    fleet_lcm
     fleet_password
     hcx_manager
     installer_appliance
     installer_bringup
     installer_topology
+    mgmt_components_upgrade
     nsx_cluster
     nsx_compute_collection
     nsx_context_profile
@@ -73,6 +75,9 @@ ______________
     nsx_upgrade
     nsx_uplink_profile
     nsx_vidm
+    ops_client
+    ops_patch_orchestrator
+    ops_patch_provider
     ovf_deploy
     ovftool_deploy
     sddc_avn
@@ -132,6 +137,7 @@ ______________
     vcenter_tag_category
     vcenter_vm
     vcenter_vm_class
+    vcf_upgrade
     vcfa_action
     vcfa_action_secret
     vcfa_action_subscription

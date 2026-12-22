@@ -22,10 +22,12 @@ _____________
     vcf_esxi_service
     vcf_esxi_syslog
     vcf_esxi_vlcm
+    vcf_fleet_lcm
     vcf_hcx
     vcf_installer_appliance
     vcf_installer_bringup
     vcf_installer_topology
+    vcf_mgmt_components_upgrade
     vcf_nsx_cluster_vip
     vcf_nsx_dhcp
     vcf_nsx_dns_servers
@@ -50,6 +52,7 @@ _____________
     vcf_nsx_transport_zone
     vcf_nsx_uplink_profile
     vcf_nsx_vidm
+    vcf_ops_patch
     vcf_sddc_domain
     vcf_sddc_host
     vcf_sddc_manager
@@ -57,6 +60,7 @@ _____________
     vcf_sddc_manager_password_policy
     vcf_sddc_manager_tls_min_version
     vcf_sddc_manager_tls_profile
+    vcf_upgrade
     vcf_vc_patch
     vcf_vccluster_resource_pool
     vcf_vcenter_ad_domain
