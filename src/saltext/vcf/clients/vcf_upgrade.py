@@ -96,6 +96,24 @@ def _id(value, name):
     return str(value)
 
 
+def _precheck_issue_summary(issues):
+    """Describe named findings using the severity and importance reported by SDDC Manager."""
+    findings = []
+    for issue in issues or []:
+        name = issue.get("validationName")
+        if not name:
+            continue
+        severity = str(issue.get("severity") or "ERROR").upper()
+        importance = issue.get("importanceLevel")
+        label = f"severity={severity}"
+        if importance:
+            label += f", importance={importance}"
+        finding = f"{name} ({label})"
+        if finding not in findings:
+            findings.append(finding)
+    return "; ".join(findings) if findings else "inspect get_precheck_status"
+
+
 class VcfUpgradeProvider:
     def __init__(
         self,
@@ -792,6 +810,16 @@ class VcfUpgradeProvider:
         if not isinstance(node, dict):
             return
         ctx = node.get("context") or {}
+        # SDDC Manager 9.0 returns remediationMessage on the error node.
+        # Convert it to the 9.1 list format before filtering, since an INFO
+        # node can carry remediation for a warning notification.
+        remediations = list(node.get("remediations") or [])
+        if remediation_message := node.get("remediationMessage"):
+            remediation = {"message": remediation_message}
+            if remediation_url := node.get("remediationUrl"):
+                remediation["link"] = remediation_url
+            if remediation not in remediations:
+                remediations.append(remediation)
         if node.get("errorCode"):
             # Successful runs also carry an errorCode (e.g. ``...info``) with INFO severity.
             # A missing or unknown severity is treated as an error.
@@ -804,19 +832,29 @@ class VcfUpgradeProvider:
                         "severity": severity,
                         "resource": resource_hint,
                         "validationName": ctx.get("validationName"),
+                        "importanceLevel": ctx.get("importanceLevel"),
+                        "validationStatus": ctx.get("validationStatus"),
                         "message": node.get("message"),
+                        "remediations": remediations,
                     }
                 )
         notes = node.get("notifications")
         if notes:
             for n in notes:
                 if n.get("severity") in {"ERROR", "WARNING"}:
+                    notification_remediations = list(n.get("remediations") or [])
+                    notification_remediations.extend(
+                        item for item in remediations if item not in notification_remediations
+                    )
                     out.append(
                         {
                             "severity": n.get("severity"),
                             "resource": resource_hint,
                             "validationName": ctx.get("validationName"),
+                            "importanceLevel": ctx.get("importanceLevel"),
+                            "validationStatus": ctx.get("validationStatus"),
                             "message": n.get("message"),
+                            "remediations": notification_remediations,
                         }
                     )
         else:
@@ -872,13 +910,8 @@ class VcfUpgradeProvider:
             )
             if last.get("isFinished"):
                 if last.get("failed") and fail_on_error:
-                    names = [
-                        i["validationName"]
-                        for i in last.get("issues") or []
-                        if i.get("validationName")
-                    ]
-                    detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
-                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
+                    detail = _precheck_issue_summary(last.get("issues"))
+                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed: {detail}")
                 return last
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for VCF precheck {check_set_id}")

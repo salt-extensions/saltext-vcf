@@ -35,6 +35,7 @@ except ImportError:  # POSIX has no msvcrt.
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
+from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -330,11 +331,8 @@ class VcfUpgradeOrchestrator:
         if result.get("failed"):
             # Drop the finished check set so a rerun after remediation starts a fresh one.
             self._mark(state, key, "PRECHECK_FAILED", checkSetId=None)
-            names = [
-                i["validationName"] for i in result.get("issues") or [] if i.get("validationName")
-            ]
-            detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
-            raise CommandExecutionError(f"Precheck failed for {key} ({check_set_id}){detail}")
+            detail = _precheck_issue_summary(result.get("issues"))
+            raise CommandExecutionError(f"Precheck failed for {key} ({check_set_id}): {detail}")
         self._mark(state, key, "PRECHECK_COMPLETED")
         return started
 
@@ -367,13 +365,8 @@ class VcfUpgradeOrchestrator:
             # Partial failures can arrive while the check set is still running.
             if result.get("status") in PRECHECK_TERMINAL:
                 self._mark(state, key, "PRECHECK_FAILED", checkSetId=None)
-            names = dict.fromkeys(
-                issue["validationName"]
-                for issue in result.get("issues") or []
-                if issue.get("validationName")
-            )
-            detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
-            raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
+            detail = _precheck_issue_summary(result.get("issues"))
+            raise CommandExecutionError(f"VCF precheck {check_set_id} failed: {detail}")
         self._mark(state, key, "PRECHECK_COMPLETED")
         return started
 

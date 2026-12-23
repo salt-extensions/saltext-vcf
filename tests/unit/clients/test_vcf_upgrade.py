@@ -458,6 +458,138 @@ def test_info_error_codes_do_not_fail_a_successful_precheck(provider):
     assert result["failed"] is False and result["issues"] == []
 
 
+@pytest.mark.parametrize(
+    ("warning_fields", "remediations"),
+    [
+        pytest.param(
+            {
+                "errorCode": "bundle.warning",
+                "message": "Bundle needs attention",
+                "remediationMessage": "Check the depot",
+            },
+            [{"message": "Check the depot"}],
+            id="9.0-error",
+        ),
+        pytest.param(
+            {
+                "remediationMessage": "Verify the depot credentials",
+                "remediations": [{"message": "Verify the depot URL"}],
+                "notifications": [
+                    {
+                        "severity": "WARNING",
+                        "message": "Bundle needs attention",
+                        "remediations": [
+                            {"message": "Check the depot", "link": "https://example.com/depot"},
+                            {"message": "Download the bundle"},
+                        ],
+                    }
+                ],
+            },
+            [
+                {"message": "Check the depot", "link": "https://example.com/depot"},
+                {"message": "Download the bundle"},
+                {"message": "Verify the depot URL"},
+                {"message": "Verify the depot credentials"},
+            ],
+            id="9.1-notification",
+        ),
+        pytest.param(
+            {
+                "errorCode": "bundle.info",
+                "context": {
+                    "severity": "INFO",
+                    "importanceLevel": "WARNING",
+                    "validationName": "Upgrade bundle validation",
+                },
+                "remediationMessage": "Check the depot",
+                "remediationUrl": "https://example.com/depot",
+                "notifications": [{"severity": "WARNING", "message": "Bundle needs attention"}],
+            },
+            [{"message": "Check the depot", "link": "https://example.com/depot"}],
+            id="9.1-notification-with-parent-remediation",
+        ),
+    ],
+)
+def test_precheck_reports_importance_and_severity_for_each_finding(
+    provider, warning_fields, remediations
+):
+    provider.client.get.return_value = {
+        "status": "COMPLETED_WITH_SUCCESS",
+        "validationResult": {
+            "errorCode": "aggregate",
+            "context": {"severity": "ERROR"},
+            "nestedErrors": [
+                {
+                    "errorCode": "backup.error",
+                    "context": {
+                        "severity": "ERROR",
+                        "importanceLevel": "CRITICAL",
+                        "validationName": "vCenter backup",
+                        "validationStatus": "VALIDATION_FAILED",
+                    },
+                    "message": "Backup missing",
+                    "remediationMessage": "Perform a backup",
+                },
+                {
+                    "context": {
+                        "severity": "WARNING",
+                        "importanceLevel": "WARNING",
+                        "validationName": "Upgrade bundle validation",
+                    },
+                    **warning_fields,
+                },
+            ],
+        },
+    }
+    result = provider.precheck_status("run-1")
+    aggregate, backup, bundle = result["issues"]
+    assert aggregate["validationName"] is None
+    assert aggregate["remediations"] == []
+    assert backup == {
+        "severity": "ERROR",
+        "resource": None,
+        "validationName": "vCenter backup",
+        "importanceLevel": "CRITICAL",
+        "validationStatus": "VALIDATION_FAILED",
+        "message": "Backup missing",
+        "remediations": [{"message": "Perform a backup"}],
+    }
+    assert bundle == {
+        "severity": "WARNING",
+        "resource": None,
+        "validationName": "Upgrade bundle validation",
+        "importanceLevel": "WARNING",
+        "validationStatus": None,
+        "message": "Bundle needs attention",
+        "remediations": remediations,
+    }
+    with pytest.raises(ERROR) as exc:
+        provider.wait_precheck("run-1", timeout=1, interval=0.01)
+    assert "vCenter backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "Upgrade bundle validation (severity=WARNING, importance=WARNING)" in str(exc.value)
+
+
+def test_orchestrator_precheck_failure_distinguishes_warnings(workflow):
+    orch, provider = workflow
+    provider.wait_precheck.return_value = {
+        "failed": True,
+        "issues": [
+            {"severity": "ERROR", "importanceLevel": "CRITICAL", "validationName": "backup"},
+            {"severity": "WARNING", "importanceLevel": "WARNING", "validationName": "bundle"},
+        ],
+    }
+    with pytest.raises(ERROR) as exc:
+        orch._precheck_before_create(
+            {},
+            "SDDC_MANAGER",
+            {"domainId": "d", "bundleId": "b"},
+            "SDDC_MANAGER",
+            {"precheck_timeout_seconds": 10, "poll_interval_seconds": 1},
+        )
+    assert "backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "bundle (severity=WARNING, importance=WARNING)" in str(exc.value)
+
+
 def test_error_severity_error_code_still_fails(provider):
     provider.client.get.return_value = {
         "status": "COMPLETED_WITH_SUCCESS",
@@ -575,9 +707,11 @@ def test_sddc_manager_failed_precheck_blocks_create_and_rerun_starts_fresh(workf
     orch, obj = workflow
     obj.wait_precheck.return_value = {
         "failed": True,
-        "issues": [{"validationName": "Disk space"}],
+        "issues": [
+            {"validationName": "Disk space", "severity": "ERROR", "importanceLevel": "CRITICAL"}
+        ],
     }
-    with pytest.raises(orchestration.CommandExecutionError, match="Disk space"):
+    with pytest.raises(ERROR, match=r"Disk space \(severity=ERROR, importance=CRITICAL\)"):
         orch.full_upgrade("SDDC_MANAGER", "9.1.0-123")
     obj.create_upgrade.assert_not_called()
     obj.wait_precheck.return_value = {"failed": False}
@@ -1280,7 +1414,7 @@ def test_failed_draft_precheck_rerun_starts_fresh_on_same_upgrade(workflow, lega
     assert checkpoint["phase"] == ("PRECHECK_RUNNING" if legacy_checkpoint else "PRECHECK_FAILED")
     assert checkpoint["checkSetId"] == ("run-1" if legacy_checkpoint else None)
     if not legacy_checkpoint:
-        assert str(error.value).endswith(": NSX-T Backup Configuration")
+        assert str(error.value).endswith(": NSX-T Backup Configuration (severity=ERROR)")
 
     success = {"status": "COMPLETED_WITH_SUCCESS", "failed": False}
     obj.wait_precheck.reset_mock()
